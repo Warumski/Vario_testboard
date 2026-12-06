@@ -18,6 +18,9 @@ DNS responder, and it serves a small web page with:
   counter), showing that page and device really talk to each other;
 - an **I2C bus check**: green/red dot per known device (barometer, IMU,
   RTC) plus a scan of every address on the bus;
+- **live sensor readings** (`sensors.c`): BMI270 acceleration/rotation/
+  temperature, BMP581 pressure/temperature/altitude, RV-3028 time with a
+  "set from PC" button;
 - a self-contained **A/B dual-slot firmware update** — flash a new build
   over the web page, with automatic rollback if it doesn't come up healthy.
 
@@ -32,7 +35,7 @@ is still to be defined.
 |---|---|---|---|
 | USB (native, CDC-NCM) | internal | Network link to the host; carries the HTTP server. Single USB configuration (`CFG_TUD_NCM=1`, `CFG_TUD_ECM_RNDIS=0` in `tusb_config.h` — TinyUSB's net_device.h `#error`s if both are enabled at once); a BOS + MS OS 2.0 descriptor block in `usb_descriptors.c` (ported from TinyUSB's own `net_lwip_webserver` example) lets Windows 10 auto-load its inbox NCM driver. `tud_network_mac_address[]` (`02:00:00:00:00:01`) is the MAC the *host* adapter takes; lwIP's own is the same with the last bit flipped (`…:00`), so the two ends differ | TinyUSB (`tud_task()`, main loop) |
 | QSPI flash (2MB, memory-mapped) | — | Dual firmware slots + boot-selector flag sector | see Flash layout below |
-| I2C1 | GPIO18 SDA (U7-29), GPIO19 SCL (U7-30) — RP2040 datasheet table 2, F3 | VarioV1 sensor bus, 100kHz, 4k7 pull-ups R10/R9 to 3V3 on the board (internal pulls off). Devices (netlist 2026-11-21): U3 BMP581 barometer at **0x47** (SDO→3V3; CHIP_ID reg 0x01 = 0x50), U4 BMI270 IMU at **0x68** (SDO→GND; CHIP_ID reg 0x00 = 0x24), U1 RV-3028-C7 RTC at **0x52** (ID reg 0x28, factory value — read, not matched), B1 nPM1300 PMIC (address not checked; visible in the bus scan). Both Bosch parts have CSB→3V3 (I2C mode). Interrupt lines, not used yet: BMP581 INT→GPIO25, BMI270 INT1/INT2→GPIO23/24, RV-3028 INT→GPIO22 | main loop (`i2c_bus_scan()`, once a second) |
+| I2C1 | GPIO18 SDA (U7-29), GPIO19 SCL (U7-30) — RP2040 datasheet table 2, F3 | VarioV1 sensor bus, 100kHz, 4k7 pull-ups R10/R9 to 3V3 on the board (internal pulls off). Devices (netlist 2026-11-21): U3 BMP581 barometer at **0x47** (SDO→3V3; CHIP_ID reg 0x01 = 0x50), U4 BMI270 IMU at **0x68** (SDO→GND; CHIP_ID reg 0x00 = 0x24), U1 RV-3028-C7 RTC at **0x52** (ID reg 0x28, factory value — read, not matched), B1 nPM1300 PMIC (address not checked; visible in the bus scan). Both Bosch parts have CSB→3V3 (I2C mode). Interrupt lines, not used yet: BMP581 INT→GPIO25, BMI270 INT1/INT2→GPIO23/24, RV-3028 INT→GPIO22 | main loop: `i2c_bus_scan()` + `sensors_retry()` once a second, `sensors_poll()` every 100ms |
 | Hardware watchdog | — | Only `watchdog_reboot()` — the reboot after `/reset`, `/flipslot` and a successful upload. No liveness watchdog yet | main loop |
 
 No other GPIOs are configured yet; stdio is off (UART and USB both disabled in
@@ -58,7 +61,11 @@ With the define it just masks core0's interrupts around the write.
 1. `boot_redirect_maybe_jump()` — literal first line; may jump into the
    other A/B slot and never return (see Boot/update subsystem below).
 2. `stdio_init_all()` — no-op for output (stdio disabled).
-   Then `i2c_bus_init()` — I2C1 on GPIO18/19.
+   Then `i2c_bus_init()` — I2C1 on GPIO18/19 — and `sensors_init()`:
+   BMI270 config upload + normal mode, BMP581 setup (details below). The
+   BMI270 upload blocks ~0.8s (8KB at 100kHz), before USB starts; skipped
+   when the chip still reports init_ok from an earlier run (an RP2040
+   reboot doesn't power-cycle it).
 3. `tusb_init()` + `init_lwip_network()` — USB CDC-NCM + lwIP, static
    link-local address `169.254.7.1/16` for the device itself, plus a
    minimal fixed-single-lease DHCP server (`dhcp_server.c`, hands out
@@ -113,13 +120,20 @@ interface-up would otherwise stall the boot for 3s.
   byte; 2ms timeout per transfer), then probes every non-reserved 7-bit
   address (1-byte read). Before that it reads both line levels; if SDA or
   SCL sits low the scan is skipped and reported as "bus low". Blocking,
-  roughly 15-20ms at 100kHz (estimate, not measured).
+  roughly 15-20ms at 100kHz (estimate, not measured). Followed by
+  `sensors_retry()`: re-runs the init of a sensor that isn't running
+  (BMI270 config upload at most 3 times per boot, each blocking ~0.8s).
+- `sensors_poll()` — every 100ms: BMI270 12 data bytes + temperature,
+  BMP581 6 bytes, RV-3028 7 time registers + status; ~3ms of I2C at
+  100kHz (estimate).
 
 **HTTP surface:**
 | CGI endpoint | Effect |
 |---|---|
 | `/count` | Click counter +1; replies with `/status.shtml`, so the new value comes back at once |
 | `/countreset` | Click counter = 0; replies with `/status.shtml` |
+| `/rtcset?y=&mo=&d=&wd=&h=&mi=&s=` | Writes the PC's local time into the RV-3028 (24h, weekday 0-6 as JS `getDay()`, year 2000-2099, range-checked) and clears PORF; replies with `/status.shtml`. The page sends it at the PC's next full second |
+| `/imurange?acc=0-3&gyr=0-4` | BMI270 ranges, register codes (acc ±2/4/8/16 g, gyr ±2000/1000/500/250/125 °/s); kept across a re-init, lost on reboot; replies with `/status.shtml` |
 | `/reset` | Deferred plain reboot |
 | `/flipslot` | Deferred A/B slot switch + reboot (manual, no upload) |
 | `/upload` (POST, see `flash_upload.c`) | Streams a UF2 payload into the inactive slot |
@@ -136,6 +150,9 @@ interface-up would otherwise stall the boot for 3s.
 | 6 `polls` | `status_polls_served` — status replies sent since boot |
 | 7 `clicks` | `click_counter` — the page's click counter |
 | 8 `i2c` | Known devices, `state,id` per device, `;`-separated, order barometer;IMU;RTC. state `-` (not scanned), `ok`, `nak` (no answer), `badid` (answered, wrong chip ID), `alt` (no answer at the expected address but at the part's other strap address — BMP581 0x46, BMI270 0x69 — id is then `<id>@<addr>`); id = ID register read (hex) or `--` |
+| 10 `imu` | BMI270: `ok,ax,ay,az,gx,gy,gz,temp,acc_code,gyr_code` (g, °/s, °C; temp `--` while invalid; range register codes, see Sensors), `absent`, `failed,<INTERNAL_STATUS hex>`, or `noread` |
+| 11 `baro` | BMP581: `ok,pressure_Pa,temp_C`, `absent`, `failed,<STATUS hex>`, or `noread` |
+| 12 `rtc` | RV-3028: `ok,YYYY-MM-DD HH:MM:SS,weekday,porf` or `absent` |
 | 9 `i2cscan` | Every 7-bit address that acknowledged in the last scan (hex, space-separated), `none`, `-` before the first scan, or `bus low (SDA=x SCL=y)` |
 
 `status.shtml` is positional: line N ↔ `ssi_tags[N]` in `X_VARIO.c` ↔
@@ -158,9 +175,51 @@ TCP stack while the device was busy (flash writes, reboots).
   right chip ID, or for the RTC answered at all; red = no answer or wrong
   ID; grey = not scanned yet), part, address, and the ID read back; under
   it the bus-scan address list.
+- *Sensors*: three cards. IMU (full width) — range dropdowns (follow the
+  device's readback unless focused); one level-meter bar per accel axis,
+  fill = |a| / range, colour hsl 120→0 (green → red), full at the range
+  limit, signed value next to it; |a| (~1.00 g at rest); gyro X/Y/Z with
+  "(at range limit)" at ≥99 % of the range; chip temperature; a round
+  attitude display (SVG artificial horizon) of tilt from gravity, chip
+  axes: roll = atan2(ay, az), pitch = atan2(−ax, √(ay²+az²)), 1.6 px/°,
+  with "Set level" (page-side zero). No heading: the board has no
+  magnetometer. Barometer — pressure (hPa),
+  temperature, standard-atmosphere altitude h = 44330.8·(1 − (p/101325
+  Pa)^0.190263) m, and a page-side relative altitude with a Zero button.
+  RTC — its time, PORF state, RTC minus PC in seconds, "Set from this PC".
 - *Firmware*: version, running slot, file selection + client-side UF2
   check, Upload & Flip, Flip Slot, Reset, last upload result, diagnostics.
 - Dark/light theme toggle (saved in `localStorage`).
+
+## Sensors (`sensors.c`)
+
+Every register value and conversion, with the datasheet page it comes
+from, is in the comment blocks of `sensors.c`. In short:
+
+- **BMI270** (0x68): datasheet §3 start-up — PWR_CONF=0x00, ≥450µs,
+  INIT_CTRL=0, 8KB config file into INIT_DATA (in 64-byte chunks, offset
+  via INIT_ADDR_0/1 in bytes/2), INIT_CTRL=1, ≥20ms, INTERNAL_STATUS =
+  0x01 (init_ok); then normal mode PWR_CTRL=0x0E, ACC_CONF=0xA8 (100Hz),
+  GYR_CONF=0xA9 (200Hz), PWR_CONF=0x02. While adv_power_save is on (reset
+  state) writes need ≥450µs spacing (p.27) — 1ms is used. Ranges: the
+  lowest at boot, ACC_RANGE=0 (±2g, 16384 LSB/g) and GYR_RANGE=4 (±125°/s,
+  262.4 LSB/(°/s)); selectable from the page (`/imurange`), scale =
+  32768/full scale for acc, table p.103 for gyr. Temperature 23°C +
+  raw/512 (0x8000 invalid).
+- **BMP581** (0x47): checks CHIP_ID 0x50 and STATUS nvm_err=0. It comes
+  up in DEEP STANDBY (p.16), where STATUS reads 0x01 — nvm_rdy is 0 there
+  and only turns 1 in plain STANDBY (p.29), so it must not be required
+  (the first version did, and reported `failed,01` on a healthy chip).
+  Mode changes go through STANDBY: ODR_CONFIG=0xDC (standby, deep standby
+  off), wait 3ms (t_standby 2.5ms max, p.11), OSR_CONFIG=0x60 (pressure
+  on, ×16 / temperature ×1, 0.21 Pa RMS), ODR_CONFIG=0xDD (10Hz, normal),
+  read back pwr_mode = 01. Data: 6 bytes from 0x1D — temperature
+  s24/2^16 °C, pressure u24/2^6 Pa. Verified on the first board
+  2026-12-06: 987.9 hPa, 25.5 °C.
+- **RV-3028** (0x52): no init. Time registers 00h-06h (BCD, 24h) and
+  Status 0Eh PORF (1 = time not set since power-up). VBACKUP comes from
+  the main battery through U2, so without a battery the time is lost
+  with 3V3, and PORF is 1 after every power-up.
 
 ## Boot / firmware-update subsystem (`boot_redirect.c/h`, `flash_upload.c/h`)
 
@@ -286,8 +345,9 @@ release, check `ncm_device.c` and drop this section.
   (pin 11) at GND is allowed only while `IF_CONF.ois_en = 0` (default) —
   firmware must never enable OIS. Not expected to stop I2C presence
   detection; open question for the next board revision.
-- **BMP581 (U3) not answering** (first VarioV1 board, 2026-11-21; BMI270
-  and RV-3028 answer). Checked and ruled out: read sequence (register
+- **BMP581 (U3) not answering — resolved** (first VarioV1 board,
+  2026-11-21; answering by 2026-12-06 after work on the board, cause not
+  recorded). Kept for reference. Checked and ruled out: read sequence (register
   write + repeated start + read = datasheet §5.6.2), 100kHz (supported),
   no 0x7E I3C broadcast on the bus (would switch it to I3C, §5.1), pinout
   (symbol = table 28), PCB pad nets = netlist (0 differences, 0 opens),
@@ -314,6 +374,8 @@ release, check `ncm_device.c` and drop this section.
 | File | Role |
 |---|---|
 | `X_VARIO.c` | `main()`, USB↔lwIP glue, network setup, communication-test counters, CGI and SSI handlers |
+| `sensors.c/h` | BMI270 / BMP581 / RV-3028 init and readings, SSI formatting, RTC set. The comment blocks there list every register value with its datasheet page |
+| `bmi270_config.h` | Bosch's 8KB BMI270 config file, extracted unchanged from BMI270_SensorAPI `bmi270.c` v2.86.1 (BSD-3-Clause, notice kept in the file) |
 | `i2c_bus.c/h` | VarioV1 I2C bus: known-device ID checks + full bus scan, formatting for the SSI tags |
 | `boot_redirect.c/h` | A/B slot flag + software jump |
 | `flash_upload.c/h` | Web-based firmware upload into the inactive slot |

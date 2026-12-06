@@ -7,6 +7,8 @@
 #include "dhcp_server.h"
 #include "dns_server.h"
 #include "i2c_bus.h"
+#include "sensors.h"
+#include <stdlib.h>
 #include "tusb.h"
 #include "lwip/init.h"
 #include "lwip/netif.h"
@@ -23,7 +25,8 @@
 // (CDC-NCM) + web server + A/B firmware update over the web page. A small
 // test counter shows that the page and the device are talking to each
 // other (see "Communication test" below), and the I2C bus is checked for
-// the board's barometer, IMU and RTC (i2c_bus.c).
+// the board's barometer, IMU and RTC (i2c_bus.c), whose readings the page
+// shows live (sensors.c).
 //
 // Single-core: core1 is never started. It stays parked in the boot ROM,
 // which never reads flash — that's why CMakeLists.txt sets
@@ -290,7 +293,40 @@ const char *captive_portal_cgi_handler(int iIndex, int iNumParams, char *pcParam
     return "/index.html";
 }
 
+// --------------------------------------------------------------------+
+// RV-3028 time from the browser: /rtcset?y=&mo=&d=&wd=&h=&mi=&s= (local
+// time of the PC, weekday 0-6 as JS getDay()). Replies with the status,
+// so the page sees the new RTC time at once.
+// --------------------------------------------------------------------+
+const char *rtcset_cgi_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
+    (void) iIndex;
+    int v[7] = { -1, -1, -1, -1, -1, -1, -1 };
+    static const char *const names[7] = { "y", "mo", "d", "wd", "h", "mi", "s" };
+    for (int i = 0; i < iNumParams; i++) {
+        for (int k = 0; k < 7; k++) {
+            if (strcmp(pcParam[i], names[k]) == 0) v[k] = atoi(pcValue[i]);
+        }
+    }
+    sensors_rtc_set(v[0], v[1], v[2], v[3], v[4], v[5], v[6]); // range-checked there
+    return "/status.shtml";
+}
+
+// BMI270 ranges from the page: /imurange?acc=0-3&gyr=0-4 (register codes,
+// see sensors.h). Replies with the status.
+const char *imurange_cgi_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
+    (void) iIndex;
+    int acc = -1, gyr = -1;
+    for (int i = 0; i < iNumParams; i++) {
+        if (strcmp(pcParam[i], "acc") == 0) acc = atoi(pcValue[i]);
+        if (strcmp(pcParam[i], "gyr") == 0) gyr = atoi(pcValue[i]);
+    }
+    sensors_imu_set_range(acc, gyr); // range-checked there
+    return "/status.shtml";
+}
+
 static const tCGI cgi_handlers[] = {
+    {"/rtcset", rtcset_cgi_handler},
+    {"/imurange", imurange_cgi_handler},
     {"/count", count_cgi_handler},
     {"/countreset", countreset_cgi_handler},
     {"/reset", reset_cgi_handler},
@@ -307,7 +343,7 @@ static const tCGI cgi_handlers[] = {
 // to 8 characters (LWIP_HTTPD_MAX_TAG_NAME_LEN); a longer one silently
 // never matches.
 // --------------------------------------------------------------------+
-static const char *ssi_tags[] = { "fwver", "slot", "peek", "flag", "upload", "uptime", "polls", "clicks", "i2c", "i2cscan" };
+static const char *ssi_tags[] = { "fwver", "slot", "peek", "flag", "upload", "uptime", "polls", "clicks", "i2c", "i2cscan", "imu", "baro", "rtc" };
 
 static u16_t ssi_handler(int iIndex, char *pcInsert, int iInsertLen) {
     switch (iIndex) {
@@ -346,6 +382,12 @@ static u16_t ssi_handler(int iIndex, char *pcInsert, int iInsertLen) {
             return (u16_t) i2c_bus_format_devices(pcInsert, (size_t) iInsertLen);
         case 9: // i2cscan — every address that acknowledged in the last scan
             return (u16_t) i2c_bus_format_scan(pcInsert, (size_t) iInsertLen);
+        case 10: // imu — BMI270 acc/gyr/temp (sensors.c)
+            return (u16_t) sensors_format_imu(pcInsert, (size_t) iInsertLen);
+        case 11: // baro — BMP581 pressure/temp
+            return (u16_t) sensors_format_baro(pcInsert, (size_t) iInsertLen);
+        case 12: // rtc — RV-3028 time + PORF
+            return (u16_t) sensors_format_rtc(pcInsert, (size_t) iInsertLen);
         default:
             return 0;
     }
@@ -360,6 +402,7 @@ int main() {
     stdio_init_all(); // no-op for output: UART and USB stdio are both disabled (see CMakeLists.txt)
 
     i2c_bus_init();
+    sensors_init(); // BMI270 config upload blocks ~0.8s here (before USB starts)
 
     // USB stack, lwIP network interface & HTTP server
     tusb_init();
@@ -381,6 +424,8 @@ int main() {
     // see i2c_bus_scan()). The first one 1s after boot, so every device
     // is well past its power-on start-up.
     absolute_time_t next_i2c_scan_at = make_timeout_time_ms(1000);
+    // Sensor readings at 10Hz — the page's poll rate.
+    absolute_time_t next_sensor_poll_at = make_timeout_time_ms(100);
 
     while (true) {
         tud_task();             // TinyUSB device stack
@@ -402,7 +447,12 @@ int main() {
 
         if (time_reached(next_i2c_scan_at)) {
             i2c_bus_scan();
+            sensors_retry(); // re-inits a sensor that answers now but isn't running
             next_i2c_scan_at = make_timeout_time_ms(1000);
+        }
+        if (time_reached(next_sensor_poll_at)) {
+            sensors_poll();
+            next_sensor_poll_at = make_timeout_time_ms(100);
         }
     }
 

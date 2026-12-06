@@ -46,9 +46,9 @@ typedef struct {
 
 // Order is the order of the "i2c" SSI field and of the page's rows.
 static known_dev_t known_devs[] = {
-    { .addr = 0x47, .alt_addr = 0x46, .id_reg = 0x01, .id_check = true,  .id_expect = 0x50 }, // BMP581
-    { .addr = 0x68, .alt_addr = 0x69, .id_reg = 0x00, .id_check = true,  .id_expect = 0x24 }, // BMI270
-    { .addr = 0x52, .alt_addr = 0,    .id_reg = 0x28, .id_check = false, .id_expect = 0x00 }, // RV-3028-C7
+    { .addr = I2C_ADDR_BMP581, .alt_addr = 0x46, .id_reg = 0x01, .id_check = true,  .id_expect = 0x50 }, // BMP581
+    { .addr = I2C_ADDR_BMI270, .alt_addr = 0x69, .id_reg = 0x00, .id_check = true,  .id_expect = 0x24 }, // BMI270
+    { .addr = I2C_ADDR_RV3028, .alt_addr = 0,    .id_reg = 0x28, .id_check = false, .id_expect = 0x00 }, // RV-3028-C7
 };
 #define NUM_KNOWN_DEVS (sizeof(known_devs) / sizeof(known_devs[0]))
 
@@ -73,10 +73,28 @@ void i2c_bus_init(void) {
 // Register read: write the register address (no stop), repeated start,
 // read one byte. Returns the byte, or -1 on NAK/timeout.
 static int read_reg(uint8_t addr, uint8_t reg) {
-    if (i2c_write_timeout_us(I2C_BUS_INST, addr, &reg, 1, true, I2C_TIMEOUT_US) != 1) return -1;
     uint8_t val;
-    if (i2c_read_timeout_us(I2C_BUS_INST, addr, &val, 1, false, I2C_TIMEOUT_US) != 1) return -1;
-    return val;
+    return i2c_bus_read(addr, reg, &val, 1) ? val : -1;
+}
+
+bool i2c_bus_read(uint8_t addr, uint8_t reg, uint8_t *dst, size_t len) {
+    if (i2c_write_timeout_us(I2C_BUS_INST, addr, &reg, 1, true, I2C_TIMEOUT_US) != 1) return false;
+    // Timeout scaled with the length: ~90us per byte at 100kHz.
+    uint32_t timeout = I2C_TIMEOUT_US + (uint32_t) len * 100u;
+    return i2c_read_timeout_us(I2C_BUS_INST, addr, dst, len, false, timeout) == (int) len;
+}
+
+bool i2c_bus_write(uint8_t addr, uint8_t reg, const uint8_t *src, size_t len) {
+    uint8_t buf[1 + I2C_BUS_MAX_WRITE];
+    if (len > I2C_BUS_MAX_WRITE) return false;
+    buf[0] = reg;
+    for (size_t i = 0; i < len; i++) buf[1 + i] = src[i];
+    uint32_t timeout = I2C_TIMEOUT_US + (uint32_t) len * 100u;
+    return i2c_write_timeout_us(I2C_BUS_INST, addr, buf, len + 1, false, timeout) == (int) (len + 1);
+}
+
+bool i2c_bus_write_reg(uint8_t addr, uint8_t reg, uint8_t val) {
+    return i2c_bus_write(addr, reg, &val, 1);
 }
 
 // Reserved 7-bit addresses (0000xxx, 1111xxx) are skipped by the scan.

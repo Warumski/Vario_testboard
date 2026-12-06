@@ -35,6 +35,9 @@
       --border: #3a3a3a;
       --ok: #43a047;
       --bad: #e53935;
+      --sky: #2f6aa3;      /* attitude display */
+      --ground: #7a4f26;
+      --att-line: #ffffff;
     }
 
     :root[data-theme="light"] {
@@ -48,6 +51,9 @@
       --border: #d0d0d0;
       --ok: #2e7d32;
       --bad: #c62828;
+      --sky: #6fa8dc;
+      --ground: #b07a45;
+      --att-line: #ffffff;
     }
 
     body {
@@ -193,6 +199,106 @@
     .devName { min-width: 80px; font-weight: 600; }
     .devPart { min-width: 170px; color: var(--text-muted); font-size: 13px; }
     .devInfo { color: var(--text-muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+
+    /* Sensors: one card per sensor, label/value rows. */
+    .sensCards {
+      display: grid;
+      /* min(): one column on screens narrower than one 200px card */
+      grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+      gap: 10px;
+      margin: 12px 0;
+    }
+    .sensCard {
+      min-width: 0;   /* lets a grid cell shrink below its content's width */
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--surface);
+      padding: 8px 12px 10px;
+    }
+    .sensTitle { font-weight: 600; margin-bottom: 4px; }
+    .sensState { font-size: 12px; color: var(--text-muted); margin-bottom: 6px; }
+    .sensRow {
+      display: flex;
+      flex-wrap: wrap;   /* long values drop under their label on a phone */
+      justify-content: space-between;
+      column-gap: 8px;
+      font-size: 14px;
+      padding: 1px 0;
+    }
+    .sensRow span:first-child { color: var(--text-muted); }
+    .sensRow span:last-child { margin-left: auto; text-align: right; font-variant-numeric: tabular-nums; }
+    .sensCard button { margin-top: 8px; }
+
+    /* IMU card: full grid width — ranges on top, then axis bars (left) and
+       the attitude display (right); wraps to one column on a phone. */
+    .sensCard.imuCard { grid-column: 1 / -1; }
+    .imuRanges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 16px;
+      align-items: center;
+      font-size: 13px;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+    }
+    .imuRanges select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 2px 4px;
+      margin-left: 4px;
+    }
+    .imuBody {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px 24px;
+      align-items: flex-start;
+    }
+    .imuData { flex: 1 1 260px; min-width: 0; }
+    .axisRow {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      padding: 3px 0;
+    }
+    .axisLbl { width: 14px; color: var(--text-muted); font-weight: 600; }
+    /* Level-meter bar: fill width = |value| / range, colour from green
+       (low) to red (at the range limit) — set in updateImu(). */
+    .bar {
+      flex: 1;
+      height: 14px;
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      background: var(--bg);
+      overflow: hidden;
+    }
+    .barFill {
+      height: 100%;
+      width: 0;
+      transition: width 0.1s linear, background-color 0.1s linear; /* one 10Hz poll step */
+    }
+    .axisVal { width: 76px; text-align: right; font-variant-numeric: tabular-nums; }
+    .imuAtt {
+      flex: 0 0 auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      margin: 0 auto;
+    }
+    .attDial { width: 180px; height: 180px; }
+    .attSky { fill: var(--sky); }
+    .attGround { fill: var(--ground); }
+    .attLine { stroke: var(--att-line); stroke-width: 1.5; }
+    .attLadder { stroke: var(--att-line); stroke-width: 1; opacity: 0.8; }
+    .attLadderTxt { fill: var(--att-line); font-size: 8px; opacity: 0.8; }
+    .attRim { fill: none; stroke: var(--border); stroke-width: 3; }
+    .attTick { stroke: var(--text-muted); stroke-width: 2; }
+    .attPointer { fill: var(--att-line); }
+    .attPlane { fill: none; stroke: #ffcc00; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .attAngles { font-size: 13px; font-variant-numeric: tabular-nums; }
   </style>
 </head>
 <body>
@@ -235,6 +341,76 @@
     <div class="devRow"><span class="dot" id="devDot2"></span><span class="devName">RTC</span><span class="devPart">RV-3028-C7 (U1) &middot; 0x52</span><span class="devInfo" id="devInfo2">--</span></div>
   </div>
   <p class="statusLine">Bus scan (I2C1, GPIO18 SDA / GPIO19 SCL, once a second) — addresses that answered: <span id="i2cScan">--</span></p>
+
+  <h3>Sensors</h3>
+  <!-- Live readings, 10x/s (status lines 10-12, sensors.c). -->
+  <div class="sensCards">
+    <div class="sensCard imuCard">
+      <div class="sensTitle">IMU &middot; BMI270</div>
+      <div class="sensState" id="imuState">--</div>
+      <div class="imuRanges">
+        <label>Accel range<select id="accRange" onchange="setImuRange()">
+          <option value="0">&plusmn;2 g</option><option value="1">&plusmn;4 g</option>
+          <option value="2">&plusmn;8 g</option><option value="3">&plusmn;16 g</option>
+        </select></label>
+        <label>Gyro range<select id="gyrRange" onchange="setImuRange()">
+          <option value="4">&plusmn;125 &deg;/s</option><option value="3">&plusmn;250 &deg;/s</option>
+          <option value="2">&plusmn;500 &deg;/s</option><option value="1">&plusmn;1000 &deg;/s</option>
+          <option value="0">&plusmn;2000 &deg;/s</option>
+        </select></label>
+      </div>
+      <div class="imuBody">
+        <div class="imuData">
+          <!-- One bar per axis: fills with |a| / range, full at the range limit -->
+          <div class="axisRow"><span class="axisLbl">X</span><div class="bar"><div class="barFill" id="accBar0"></div></div><span class="axisVal" id="accVal0">--</span></div>
+          <div class="axisRow"><span class="axisLbl">Y</span><div class="bar"><div class="barFill" id="accBar1"></div></div><span class="axisVal" id="accVal1">--</span></div>
+          <div class="axisRow"><span class="axisLbl">Z</span><div class="bar"><div class="barFill" id="accBar2"></div></div><span class="axisVal" id="accVal2">--</span></div>
+          <div class="sensRow"><span>|a| (1.00 g at rest)</span><span id="imuAccMag">--</span></div>
+          <div class="sensRow"><span>Gyro X / Y / Z</span><span id="imuGyr">--</span></div>
+          <div class="sensRow"><span>Chip temperature</span><span id="imuTemp">--</span></div>
+        </div>
+        <div class="imuAtt">
+          <!-- Attitude display: tilt from the accelerometer (no magnetometer on
+               the board, so no heading). Horizon group rotated by -roll and
+               shifted by pitch in updateAttitude(); 1.6 px per degree. -->
+          <svg class="attDial" viewBox="-100 -100 200 200" role="img" aria-label="Tilt: roll and pitch">
+            <defs><clipPath id="attClip"><circle r="88"></circle></clipPath></defs>
+            <g clip-path="url(#attClip)">
+              <g id="attHorizon">
+                <rect class="attSky" x="-300" y="-300" width="600" height="300"></rect>
+                <rect class="attGround" x="-300" y="0" width="600" height="300"></rect>
+                <line class="attLine" x1="-300" y1="0" x2="300" y2="0"></line>
+                <g id="attLadder"></g>
+                <path class="attPointer" d="M0,-86 L-6,-74 L6,-74 Z"></path>
+              </g>
+            </g>
+            <circle class="attRim" r="88"></circle>
+            <g id="attTicks"></g>
+            <path class="attPlane" d="M-52,0 H-18 L0,12 L18,0 H52"></path>
+            <circle r="3" fill="#ffcc00"></circle>
+          </svg>
+          <div class="attAngles">Roll <span id="attRoll">--</span> &nbsp; Pitch <span id="attPitch">--</span></div>
+          <button type="button" onclick="setLevel()">Set level</button>
+        </div>
+      </div>
+    </div>
+    <div class="sensCard">
+      <div class="sensTitle">Barometer &middot; BMP581</div>
+      <div class="sensState" id="baroState">--</div>
+      <div class="sensRow"><span>Pressure</span><span id="baroP">--</span></div>
+      <div class="sensRow"><span>Temperature</span><span id="baroT">--</span></div>
+      <div class="sensRow"><span>Altitude (1013.25 hPa ref.)</span><span id="baroAlt">--</span></div>
+      <div class="sensRow"><span>Relative altitude</span><span id="baroRel">--</span></div>
+      <button type="button" id="baroZeroBtn" onclick="zeroAltitude()" disabled>Zero relative altitude</button>
+    </div>
+    <div class="sensCard">
+      <div class="sensTitle">RTC &middot; RV-3028-C7</div>
+      <div class="sensState" id="rtcState">--</div>
+      <div class="sensRow"><span>RTC time</span><span id="rtcTime">--</span></div>
+      <div class="sensRow"><span>RTC &minus; PC</span><span id="rtcDiff">--</span></div>
+      <button type="button" onclick="setRtcFromPc()">Set from this PC</button>
+    </div>
+  </div>
 
   <h3>Firmware</h3>
   <p>Version <span id="fwver">--</span> — running Slot <span id="slot">--</span></p>
@@ -577,7 +753,7 @@
     // here. Line order must match status.shtml and ssi_tags[] in X_VARIO.c.
     function handleStatus(t, rttMs) {
       var lines = t.split(/\r?\n/);
-      if (lines.length < 10) throw new Error('short status reply');
+      if (lines.length < 13) throw new Error('short status reply');
       pagePolls++;
 
       setTextIfChanged('fwver', lines[0]);
@@ -591,6 +767,9 @@
       setTextIfChanged('clicks', lines[7]);
       updateI2cDevices(lines[8]);
       setTextIfChanged('i2cScan', lines[9]);
+      updateImu(lines[10]);
+      updateBaro(lines[11]);
+      updateRtc(lines[12]);
 
       setTextIfChanged('pagePolls', String(pagePolls));
       rttHistory.push(rttMs);
@@ -644,6 +823,182 @@
         document.getElementById('devDot' + i).className = dot;
         setTextIfChanged('devInfo' + i, info);
       }
+    }
+
+    // --- Sensors (status lines 10-12, formats in sensors.c) ------------
+    // A sensor field is "ok,..." or "absent" (no answer), "failed,<hex>"
+    // (init check failed, status register value) or "noread" (running,
+    // but the last read failed).
+    function sensorStateText(f, statusReg) {
+      if (f[0] === 'absent') return 'not answering on I2C';
+      if (f[0] === 'failed') return 'init failed (' + statusReg + ' = 0x' + (f[1] || '?') + ')';
+      if (f[0] === 'noread') return 'last read failed';
+      return '';
+    }
+
+    function fmt(v, digits) {
+      var n = parseFloat(v);
+      if (isNaN(n)) return '--';
+      return (n >= 0 ? '+' : '') + n.toFixed(digits); // fixed sign keeps the columns still
+    }
+
+    // Range register codes -> full scale (sensors.c, BMI270 DS pp.102-103)
+    var ACC_RANGE_G = [2, 4, 8, 16];
+    var GYR_RANGE_DPS = [2000, 1000, 500, 250, 125];
+    var ATT_PX_PER_DEG = 1.6;   // pitch scale of the attitude display
+    var levelRoll = 0, levelPitch = 0, lastRoll = null, lastPitch = null;
+
+    function setImuRange() {
+      fetchStatus('/imurange?acc=' + document.getElementById('accRange').value +
+                  '&gyr=' + document.getElementById('gyrRange').value);
+    }
+
+    // Static parts of the attitude display: rim ticks every 30 degrees
+    // (longer at 0/90/180/270) and a pitch ladder every 10 degrees.
+    (function buildAttitude() {
+      var NS = 'http://www.w3.org/2000/svg';
+      var ticks = document.getElementById('attTicks');
+      for (var a = 0; a < 360; a += 30) {
+        var r = a * Math.PI / 180, inner = (a % 90 === 0) ? 76 : 81;
+        var l = document.createElementNS(NS, 'line');
+        l.setAttribute('class', 'attTick');
+        l.setAttribute('x1', (Math.sin(r) * inner).toFixed(1)); l.setAttribute('y1', (-Math.cos(r) * inner).toFixed(1));
+        l.setAttribute('x2', (Math.sin(r) * 88).toFixed(1));    l.setAttribute('y2', (-Math.cos(r) * 88).toFixed(1));
+        ticks.appendChild(l);
+      }
+      var ladder = document.getElementById('attLadder');
+      for (var d = -60; d <= 60; d += 10) {
+        if (d === 0) continue;
+        var y = -d * ATT_PX_PER_DEG, half = (d % 20 === 0) ? 24 : 14;
+        var ln = document.createElementNS(NS, 'line');
+        ln.setAttribute('class', 'attLadder');
+        ln.setAttribute('x1', -half); ln.setAttribute('x2', half);
+        ln.setAttribute('y1', y); ln.setAttribute('y2', y);
+        ladder.appendChild(ln);
+        if (d % 20 === 0) {
+          var t = document.createElementNS(NS, 'text');
+          t.setAttribute('class', 'attLadderTxt');
+          t.setAttribute('x', half + 3); t.setAttribute('y', y + 3);
+          t.textContent = Math.abs(d);
+          ladder.appendChild(t);
+        }
+      }
+    })();
+
+    // Tilt from gravity (valid while the board isn't accelerating),
+    // chip axes: roll = atan2(ay, az), pitch = atan2(-ax, sqrt(ay^2+az^2)).
+    function updateAttitude(ax, ay, az) {
+      var roll = Math.atan2(ay, az) * 180 / Math.PI;
+      var pitch = Math.atan2(-ax, Math.sqrt(ay * ay + az * az)) * 180 / Math.PI;
+      lastRoll = roll; lastPitch = pitch;
+      var r = roll - levelRoll, p = pitch - levelPitch;
+      if (r > 180) r -= 360; else if (r < -180) r += 360;
+      document.getElementById('attHorizon').setAttribute('transform',
+        'rotate(' + (-r).toFixed(1) + ') translate(0 ' + (Math.max(-90, Math.min(90, p)) * ATT_PX_PER_DEG).toFixed(1) + ')');
+      setTextIfChanged('attRoll', fmt(r, 1) + '°');
+      setTextIfChanged('attPitch', fmt(p, 1) + '°');
+    }
+
+    // "Set level": the current tilt becomes 0/0 (page-side only, lost on reload)
+    function setLevel() {
+      if (lastRoll === null) return;
+      levelRoll = lastRoll; levelPitch = lastPitch;
+    }
+
+    function updateImu(text) {
+      var f = (text || '').split(',');
+      var i;
+      if (f[0] !== 'ok') {
+        setTextIfChanged('imuState', sensorStateText(f, 'INTERNAL_STATUS'));
+        ['imuAccMag', 'imuGyr', 'imuTemp', 'attRoll', 'attPitch', 'accVal0', 'accVal1', 'accVal2']
+          .forEach(function (id) { setTextIfChanged(id, '--'); });
+        for (i = 0; i < 3; i++) document.getElementById('accBar' + i).style.width = '0';
+        lastRoll = null;
+        return;
+      }
+      var accCode = parseInt(f[8], 10), gyrCode = parseInt(f[9], 10);
+      var accFs = ACC_RANGE_G[accCode] || 2, gyrFs = GYR_RANGE_DPS[gyrCode] || 125;
+      setTextIfChanged('imuState', 'running: acc 100 Hz \u00b1' + accFs + ' g, gyro 200 Hz \u00b1' + gyrFs + ' °/s');
+      // Dropdowns follow the device, except while one is being used
+      var accSel = document.getElementById('accRange'), gyrSel = document.getElementById('gyrRange');
+      if (document.activeElement !== accSel && accSel.value !== String(accCode)) accSel.value = String(accCode);
+      if (document.activeElement !== gyrSel && gyrSel.value !== String(gyrCode)) gyrSel.value = String(gyrCode);
+
+      var a = [parseFloat(f[1]), parseFloat(f[2]), parseFloat(f[3])];
+      for (i = 0; i < 3; i++) {
+        var frac = Math.min(Math.abs(a[i]) / accFs, 1);
+        var bar = document.getElementById('accBar' + i);
+        bar.style.width = (frac * 100).toFixed(1) + '%';
+        bar.style.backgroundColor = 'hsl(' + Math.round(120 * (1 - frac)) + ', 70%, 45%)'; // green -> red
+        setTextIfChanged('accVal' + i, fmt(a[i], 3) + ' g');
+      }
+      setTextIfChanged('imuAccMag', Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).toFixed(3) + ' g');
+      var g = [parseFloat(f[4]), parseFloat(f[5]), parseFloat(f[6])];
+      var gyrSat = Math.max(Math.abs(g[0]), Math.abs(g[1]), Math.abs(g[2])) >= gyrFs * 0.99;
+      setTextIfChanged('imuGyr', fmt(g[0], 1) + ' ' + fmt(g[1], 1) + ' ' + fmt(g[2], 1) + ' °/s' + (gyrSat ? ' (at range limit)' : ''));
+      setTextIfChanged('imuTemp', f[7] === '--' ? '--' : parseFloat(f[7]).toFixed(1) + ' °C');
+      updateAttitude(a[0], a[1], a[2]);
+    }
+
+    // Standard-atmosphere altitude (ICAO, valid in the troposphere):
+    // h = 44330.8 * (1 - (p / p0)^0.190263) m, p0 = 101325 Pa.
+    var altZero = null;  // altitude at the last "zero" press, page-side only
+    var lastAlt = null;
+    function zeroAltitude() { altZero = lastAlt; }
+
+    function updateBaro(text) {
+      var f = (text || '').split(',');
+      if (f[0] !== 'ok') {
+        setTextIfChanged('baroState', sensorStateText(f, 'STATUS / ODR_CONFIG'));
+        ['baroP', 'baroT', 'baroAlt', 'baroRel'].forEach(function (id) { setTextIfChanged(id, '--'); });
+        lastAlt = null;
+        document.getElementById('baroZeroBtn').disabled = true; // nothing to zero without a reading
+        return;
+      }
+      document.getElementById('baroZeroBtn').disabled = false;
+      setTextIfChanged('baroState', 'running: 10 Hz, pressure oversampling x16');
+      var pa = parseFloat(f[1]);
+      lastAlt = 44330.8 * (1 - Math.pow(pa / 101325, 0.190263));
+      setTextIfChanged('baroP', (pa / 100).toFixed(2) + ' hPa');
+      setTextIfChanged('baroT', parseFloat(f[2]).toFixed(2) + ' °C');
+      setTextIfChanged('baroAlt', lastAlt.toFixed(1) + ' m');
+      setTextIfChanged('baroRel', altZero === null ? 'press "Zero"' : fmt(lastAlt - altZero, 2) + ' m');
+    }
+
+    // "ok,YYYY-MM-DD HH:MM:SS,weekday,porf"
+    function updateRtc(text) {
+      var f = (text || '').split(',');
+      if (f[0] !== 'ok') {
+        setTextIfChanged('rtcState', 'not answering on I2C');
+        setTextIfChanged('rtcTime', '--');
+        setTextIfChanged('rtcDiff', '--');
+        return;
+      }
+      setTextIfChanged('rtcState', f[3] === '1'
+        ? 'time not set since power-up (PORF = 1) — no backup supply on this board yet'
+        : 'running, time set (PORF = 0)');
+      setTextIfChanged('rtcTime', f[1]);
+      // Both read as local wall time; the RTC has 1 s resolution, so 0 or
+      // +-1 s is "in step".
+      var m = /^(\d+)-(\d+)-(\d+) (\d+):(\d+):(\d+)$/.exec(f[1]);
+      if (m) {
+        var rtc = new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+        var diff = Math.round((rtc.getTime() - Date.now()) / 1000);
+        setTextIfChanged('rtcDiff', (diff >= 0 ? '+' : '') + diff + ' s');
+      } else {
+        setTextIfChanged('rtcDiff', '--');
+      }
+    }
+
+    // Sends the PC's local time right at its next full second, so the RTC
+    // (whose second restarts when written) lines up within the HTTP
+    // latency.
+    function setRtcFromPc() {
+      setTimeout(function () {
+        var n = new Date();
+        fetchStatus('/rtcset?y=' + n.getFullYear() + '&mo=' + (n.getMonth() + 1) + '&d=' + n.getDate() +
+          '&wd=' + n.getDay() + '&h=' + n.getHours() + '&mi=' + n.getMinutes() + '&s=' + n.getSeconds());
+      }, 1000 - new Date().getMilliseconds());
     }
 
     function fetchStatus(url) {

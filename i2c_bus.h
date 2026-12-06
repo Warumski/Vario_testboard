@@ -2,6 +2,24 @@
 #define I2C_BUS_H
 
 #include <stddef.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+// 7-bit addresses on the VarioV1 bus (netlist straps, see i2c_bus.c)
+#define I2C_ADDR_BMP581  0x47
+#define I2C_ADDR_BMI270  0x68
+#define I2C_ADDR_RV3028  0x52
+
+// Largest payload i2c_bus_write() takes in one call (it copies register
+// address + data into a stack buffer).
+#define I2C_BUS_MAX_WRITE 64
+
+// Register access on I2C1, with timeouts (no hang on a stuck bus):
+// read = register address write + repeated start + len-byte read;
+// write = register address followed by len data bytes in one transfer.
+bool i2c_bus_read(uint8_t addr, uint8_t reg, uint8_t *dst, size_t len);
+bool i2c_bus_write(uint8_t addr, uint8_t reg, const uint8_t *src, size_t len);
+bool i2c_bus_write_reg(uint8_t addr, uint8_t reg, uint8_t val);
 
 // --------------------------------------------------------------------+
 // VarioV1 I2C bus: presence check of the known devices + full bus scan.
