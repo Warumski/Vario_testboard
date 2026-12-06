@@ -299,6 +299,33 @@
     .attPointer { fill: var(--att-line); }
     .attPlane { fill: none; stroke: #ffcc00; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
     .attAngles { font-size: 13px; font-variant-numeric: tabular-nums; }
+
+    /* Board test cards: small control rows */
+    .ctlRow {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 8px;
+      margin: 6px 0;
+      font-size: 13px;
+    }
+    .ctlRow button { margin-top: 0; padding: 4px 10px; }
+    .ctlRow select, .ctlRow input[type="number"] {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 2px 4px;
+    }
+    .ctlRow input[type="number"] { width: 70px; }
+    .ctlRow input[type="range"] { flex: 1; min-width: 100px; accent-color: var(--accent); }
+    .ctlRow input[type="color"] {
+      width: 40px; height: 26px; padding: 1px;
+      border: 1px solid var(--border); border-radius: 4px; background: none;
+    }
+    .swatch { width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--border); padding: 0; }
+    .btnOn { background-color: var(--ok) !important; color: #fff; }
+    .note { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
   </style>
 </head>
 <body>
@@ -409,6 +436,81 @@
       <div class="sensRow"><span>RTC time</span><span id="rtcTime">--</span></div>
       <div class="sensRow"><span>RTC &minus; PC</span><span id="rtcDiff">--</span></div>
       <button type="button" onclick="setRtcFromPc()">Set from this PC</button>
+    </div>
+  </div>
+
+  <h3>Board Test</h3>
+  <!-- Status lines 13-17 (led.c, buzzer.c, dataflash.c, pmic.c). -->
+  <div class="sensCards">
+    <div class="sensCard">
+      <div class="sensTitle">RGB LED &middot; FZ2812 (GP9)</div>
+      <div class="sensState" id="ledState">--</div>
+      <div class="ctlRow">
+        <button type="button" class="swatch" style="background:#ff0000" title="Red" onclick="ledSend('rgb=FF0000')"></button>
+        <button type="button" class="swatch" style="background:#00ff00" title="Green" onclick="ledSend('rgb=00FF00')"></button>
+        <button type="button" class="swatch" style="background:#0000ff" title="Blue" onclick="ledSend('rgb=0000FF')"></button>
+        <button type="button" class="swatch" style="background:#ffffff" title="White" onclick="ledSend('rgb=FFFFFF')"></button>
+        <button type="button" class="swatch" style="background:#000000" title="Off" onclick="ledSend('rgb=000000')"></button>
+        <input type="color" id="ledColor" value="#ff8000" onchange="ledSend('rgb=' + this.value.substr(1))" title="Any colour">
+      </div>
+      <div class="ctlRow"><span>Brightness</span><input type="range" id="ledBr" min="0" max="255" value="32" onchange="ledSend('br=' + this.value)"><span id="ledBrVal">--</span></div>
+      <div class="ctlRow">
+        <button type="button" id="ledModeStatic" onclick="ledSend('mode=0')">Static</button>
+        <button type="button" id="ledModeRainbow" onclick="ledSend('mode=1')">Rainbow</button>
+        <label>Order <select id="ledOrder" onchange="ledSend('order=' + this.value)"><option value="0">GRB</option><option value="1">RGB</option></select></label>
+      </div>
+      <div class="note">Red must show red: if red and green are swapped, switch the order.</div>
+    </div>
+
+    <div class="sensCard">
+      <div class="sensTitle">Piezo &middot; PAM8904 (GP6-8)</div>
+      <div class="sensState" id="buzzState">--</div>
+      <div class="ctlRow">
+        <label>Mode <select id="buzzMode" onchange="buzzSend('mode=' + this.value)">
+          <option value="0">Off (shutdown)</option><option value="1">1x (~3 V)</option>
+          <option value="2">2x (~6 V)</option><option value="3">3x (~9 V, loudest)</option>
+        </select></label>
+      </div>
+      <div class="ctlRow"><span>Tone</span><input type="range" id="buzzFreq" min="100" max="10000" step="50" value="4000"
+        oninput="document.getElementById('buzzFreqNum').value = this.value" onchange="buzzSend('f=' + this.value)">
+        <input type="number" id="buzzFreqNum" min="100" max="10000" value="4000" onchange="buzzSend('f=' + this.value)"> Hz</div>
+      <div class="ctlRow">
+        <button type="button" id="buzzToneBtn" onclick="buzzSend(buzzPlaying ? 'tone=0' : 'tone=1')">Tone on</button>
+        <button type="button" onclick="buzzSend('beep=200')">Beep</button>
+        <button type="button" onclick="buzzSend('sweep=1')">Sweep 400&rarr;2000 Hz</button>
+      </div>
+      <div class="note">The piezo is likely loudest near its ~4 kHz rating.</div>
+    </div>
+
+    <div class="sensCard">
+      <div class="sensTitle">Data flash &middot; W25Q16JV (SPI0)</div>
+      <div class="sensRow"><span>JEDEC ID</span><span id="dfJedec">--</span></div>
+      <div class="sensRow"><span>Test result</span><span id="dfResult">--</span></div>
+      <button type="button" id="dfTestBtn" onclick="fetchStatus('/dflash?test=1')">Erase / write / verify test</button>
+      <div class="note">Erases the last 4 KB sector (0x1FF000), writes one 256-byte page and reads it back.</div>
+    </div>
+
+    <div class="sensCard">
+      <div class="sensTitle">PMIC &middot; nPM1300 (read-only)</div>
+      <div class="sensState" id="pmicState">--</div>
+      <div class="sensRow"><span>VBUS</span><span id="pmicVbus">--</span></div>
+      <div class="sensRow"><span>Input current limit</span><span id="pmicIlim">--</span></div>
+      <div class="sensRow"><span>USB-C detect (CC)</span><span id="pmicCc">--</span></div>
+      <div class="sensRow"><span>Charger status</span><span id="pmicChg">--</span></div>
+      <div class="sensRow"><span>Charger error</span><span id="pmicErr">--</span></div>
+      <div class="sensRow"><span>VBAT</span><span id="pmicVbat">--</span></div>
+      <div class="sensRow"><span>Die temperature</span><span id="pmicDie">--</span></div>
+      <div class="sensRow"><span>SW2 button (SHPHLD)</span><span id="pmicBtn">--</span></div>
+      <div class="note">No settings are changed. Register map from Nordic's Zephyr driver (datasheet not on file).</div>
+    </div>
+
+    <div class="sensCard">
+      <div class="sensTitle">Interrupt lines (internal pull-ups)</div>
+      <div class="sensRow"><span>RTC INT &middot; GP22</span><span id="int0">--</span></div>
+      <div class="sensRow"><span>IMU INT1 &middot; GP23</span><span id="int1">--</span></div>
+      <div class="sensRow"><span>IMU INT2 &middot; GP24</span><span id="int2">--</span></div>
+      <div class="sensRow"><span>Baro INT &middot; GP25</span><span id="int3">--</span></div>
+      <div class="note">No interrupts are configured in the sensors yet: expect all high (1).</div>
     </div>
   </div>
 
@@ -753,7 +855,7 @@
     // here. Line order must match status.shtml and ssi_tags[] in X_VARIO.c.
     function handleStatus(t, rttMs) {
       var lines = t.split(/\r?\n/);
-      if (lines.length < 13) throw new Error('short status reply');
+      if (lines.length < 18) throw new Error('short status reply');
       pagePolls++;
 
       setTextIfChanged('fwver', lines[0]);
@@ -770,6 +872,11 @@
       updateImu(lines[10]);
       updateBaro(lines[11]);
       updateRtc(lines[12]);
+      updateLed(lines[13]);
+      updateBuzz(lines[14]);
+      updateDflash(lines[15]);
+      updatePmic(lines[16]);
+      updateIntPins(lines[17]);
 
       setTextIfChanged('pagePolls', String(pagePolls));
       rttHistory.push(rttMs);
@@ -999,6 +1106,100 @@
         fetchStatus('/rtcset?y=' + n.getFullYear() + '&mo=' + (n.getMonth() + 1) + '&d=' + n.getDate() +
           '&wd=' + n.getDay() + '&h=' + n.getHours() + '&mi=' + n.getMinutes() + '&s=' + n.getSeconds());
       }, 1000 - new Date().getMilliseconds());
+    }
+
+    // --- Board test (status lines 13-17) --------------------------------
+    function ledSend(q) { fetchStatus('/led?' + q); }
+    function buzzSend(q) { fetchStatus('/buzz?' + q); }
+
+    // A control follows the device's value unless the user is on it
+    function syncControl(id, value) {
+      var el = document.getElementById(id);
+      if (el !== document.activeElement && el.value !== value) el.value = value;
+    }
+
+    // "mode,brightness,order,RRGGBB"
+    function updateLed(text) {
+      var f = (text || '').split(',');
+      if (f.length < 4) return;
+      setTextIfChanged('ledState', (f[0] === '1' ? 'rainbow' : 'static #' + f[3]) + ', ' + (f[2] === '1' ? 'RGB' : 'GRB') + ' order');
+      syncControl('ledBr', f[1]);
+      setTextIfChanged('ledBrVal', f[1]);
+      syncControl('ledOrder', f[2]);
+      document.getElementById('ledModeStatic').classList.toggle('btnOn', f[0] === '0');
+      document.getElementById('ledModeRainbow').classList.toggle('btnOn', f[0] === '1');
+    }
+
+    // "mode,freq,playing"
+    var buzzPlaying = false;
+    var BUZZ_MODE_TEXT = ['off (shutdown)', '1x', '2x', '3x'];
+    function updateBuzz(text) {
+      var f = (text || '').split(',');
+      if (f.length < 3) return;
+      buzzPlaying = f[2] === '1';
+      setTextIfChanged('buzzState', 'mode ' + (BUZZ_MODE_TEXT[+f[0]] || f[0]) + ', ' + f[1] + ' Hz, ' + (buzzPlaying ? 'playing' : 'silent'));
+      syncControl('buzzMode', f[0]);
+      syncControl('buzzFreq', f[1]);
+      syncControl('buzzFreqNum', f[1]);
+      var b = document.getElementById('buzzToneBtn');
+      setTextIfChanged('buzzToneBtn', buzzPlaying ? 'Stop' : 'Tone on');
+      b.classList.toggle('btnOn', buzzPlaying);
+    }
+
+    // "JEDEC,runs,result" — result "not run" | "running" | "ok,erase_us,prog_us" | "fail,<step>"
+    var JEDEC_NAMES = { 'EF4015': 'Winbond W25Q16JV-IQ/JQ', 'EF7015': 'Winbond W25Q16JV-IM/JM' };
+    function updateDflash(text) {
+      var f = (text || '').split(',');
+      if (f.length < 3) return;
+      var id = f[0];
+      var name = JEDEC_NAMES[id] || ((id === '000000' || id === 'FFFFFF') ? 'no answer' : 'unexpected');
+      setTextIfChanged('dfJedec', id + ' (' + name + ')');
+      var r = f.slice(2), res;
+      if (r[0] === 'ok') res = 'OK (run ' + f[1] + '): erase ' + (r[1] / 1000).toFixed(1) + ' ms, program ' + (r[2] / 1000).toFixed(2) + ' ms';
+      else if (r[0] === 'fail') res = 'FAILED: ' + r.slice(1).join(',');
+      else res = r.join(',');
+      setTextIfChanged('dfResult', res);
+      document.getElementById('dfTestBtn').disabled = (r[0] === 'running');
+    }
+
+    // "absent" or "ok,vbus,ilim,detect,chg,err (hex),vbat_mV,die_C,presses,down"
+    // Charger status bit names are from memory (no nPM1300 datasheet on file).
+    var CHG_BITS = ['battery detected', 'complete', 'trickle', 'constant current', 'constant voltage', 'recharge', 'paused (die hot)', 'supplement active'];
+    function hexBits(hex, names) {
+      var v = parseInt(hex, 16), out = [];
+      for (var i = 0; i < 8; i++) if (v & (1 << i)) out.push(names[i] || ('bit' + i));
+      return out.length ? out.join(', ') : 'none';
+    }
+    function updatePmic(text) {
+      var f = (text || '').split(',');
+      var ids = ['pmicVbus', 'pmicIlim', 'pmicCc', 'pmicChg', 'pmicErr', 'pmicVbat', 'pmicDie', 'pmicBtn'];
+      if (f[0] !== 'ok') {
+        setTextIfChanged('pmicState', 'not answering at 0x6B');
+        ids.forEach(function (id) { setTextIfChanged(id, '--'); });
+        return;
+      }
+      setTextIfChanged('pmicState', 'answering at 0x6B');
+      var vb = parseInt(f[1], 16), flags = [];
+      flags.push(vb & 1 ? 'present' : 'not present');
+      if (vb & 2) flags.push('current limit active');
+      if (vb & 4) flags.push('OVERVOLTAGE');
+      if (vb & 8) flags.push('undervoltage');
+      if (vb & 16) flags.push('suspended');
+      setTextIfChanged('pmicVbus', flags.join(', '));
+      var il = parseInt(f[2], 16);
+      setTextIfChanged('pmicIlim', (il >= 1 && il <= 15 ? (il * 100) + ' mA' : 'code ' + il) + ' (0x' + f[2] + ')');
+      setTextIfChanged('pmicCc', (parseInt(f[3], 16) & 0x0A ? '1.5 A capable' : 'default / 500 mA') + ' (0x' + f[3] + ')');
+      setTextIfChanged('pmicChg', '0x' + f[4] + ' ' + hexBits(f[4], CHG_BITS));
+      setTextIfChanged('pmicErr', '0x' + f[5]);
+      setTextIfChanged('pmicVbat', f[6] === '--' ? '--' : f[6] + ' mV');
+      setTextIfChanged('pmicDie', f[7] === '--' ? '--' : f[7] + ' °C');
+      setTextIfChanged('pmicBtn', (f[9] === '1' ? 'pressed' : 'released') + ', ' + f[8] + ' presses');
+    }
+
+    // "rtc,imu1,imu2,baro" 0/1
+    function updateIntPins(text) {
+      var f = (text || '').split(',');
+      for (var i = 0; i < 4; i++) setTextIfChanged('int' + i, f[i] === undefined ? '--' : (f[i] === '1' ? '1 (high)' : '0 (LOW)'));
     }
 
     function fetchStatus(url) {

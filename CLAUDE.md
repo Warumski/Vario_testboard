@@ -15,7 +15,7 @@ afterwards.
   `X_VARIO`, targets `X_VARIO_slotA`/`X_VARIO_slotB`, combined output
   `build/X_VARIO.uf2`.
 - Git repo since 2026-12-06, GitHub `https://github.com/Warumski/Vario_testboard`
-  (created by the user; no history from X_IN14). Tags `v0.1`, `v0.2`, ...
+  (created by the user; no history from X_IN14). Tags `v0.1`, `v0.2`, `v0.3`, ...
   (the user's choice, like X_IV11). The on-device version string comes from
   `git describe` (see `GenerateVersion.cmake`).
 
@@ -84,7 +84,7 @@ PC's shared SDK; a fresh SDK install or the user's second PC needs it again.
   first, `git fetch` and look for incoming commits (the user also works from
   a second PC), commit with a descriptive message (one-line title,
   bullet-list body, as in X_IN14/X_IV11), tag the version (lowercase `v`,
-  lightweight tag; the user names the version when asking — `v0.1`, `v0.2` so far —
+  lightweight tag; the user names the version when asking — `v0.1`-`v0.3` so far ("next version" = next minor, as v0.3) —
   otherwise the next patch, e.g. `v0.1.1`), push the commit and the tag (once
   a GitHub remote exists), then **rebuild** so the embedded version string is
   the clean tag. Git identity uses the GitHub noreply email

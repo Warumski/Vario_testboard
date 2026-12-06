@@ -18,6 +18,8 @@ DNS responder, and it serves a small web page with:
   counter), showing that page and device really talk to each other;
 - an **I2C bus check**: green/red dot per known device (barometer, IMU,
   RTC) plus a scan of every address on the bus;
+- **board test controls** for everything else on VarioV1: RGB LED, piezo,
+  SPI data flash, a read-only nPM1300 PMIC monitor, interrupt-line levels;
 - **live sensor readings** (`sensors.c`): BMI270 acceleration/rotation/
   temperature, BMP581 pressure/temperature/altitude, RV-3028 time with a
   "set from PC" button;
@@ -36,9 +38,18 @@ is still to be defined.
 | USB (native, CDC-NCM) | internal | Network link to the host; carries the HTTP server. Single USB configuration (`CFG_TUD_NCM=1`, `CFG_TUD_ECM_RNDIS=0` in `tusb_config.h` — TinyUSB's net_device.h `#error`s if both are enabled at once); a BOS + MS OS 2.0 descriptor block in `usb_descriptors.c` (ported from TinyUSB's own `net_lwip_webserver` example) lets Windows 10 auto-load its inbox NCM driver. `tud_network_mac_address[]` (`02:00:00:00:00:01`) is the MAC the *host* adapter takes; lwIP's own is the same with the last bit flipped (`…:00`), so the two ends differ | TinyUSB (`tud_task()`, main loop) |
 | QSPI flash (2MB, memory-mapped) | — | Dual firmware slots + boot-selector flag sector | see Flash layout below |
 | I2C1 | GPIO18 SDA (U7-29), GPIO19 SCL (U7-30) — RP2040 datasheet table 2, F3 | VarioV1 sensor bus, 100kHz, 4k7 pull-ups R10/R9 to 3V3 on the board (internal pulls off). Devices (netlist 2026-11-21): U3 BMP581 barometer at **0x47** (SDO→3V3; CHIP_ID reg 0x01 = 0x50), U4 BMI270 IMU at **0x68** (SDO→GND; CHIP_ID reg 0x00 = 0x24), U1 RV-3028-C7 RTC at **0x52** (ID reg 0x28, factory value — read, not matched), B1 nPM1300 PMIC (address not checked; visible in the bus scan). Both Bosch parts have CSB→3V3 (I2C mode). Interrupt lines, not used yet: BMP581 INT→GPIO25, BMI270 INT1/INT2→GPIO23/24, RV-3028 INT→GPIO22 | main loop: `i2c_bus_scan()` + `sensors_retry()` once a second, `sensors_poll()` every 100ms |
+| SPI0 | GP2 SCK, GP3 MOSI, GP4 MISO, GP5 /CS (GPIO, driven high first thing at boot — no pull-up on the board) | U6 W25Q16JV 2MB data flash, mode 0, 4MHz (`dataflash.c`). /WP, /HOLD tied to 3V3 | main loop (`dataflash_task()`) |
+| PWM slice 3 A | GP6 (DIN), GP8 EN1 / GP7 EN2 (GPIO; 100k pull-downs R1/R2) | U5 PAM8904 piezo driver → IC1 piezo: 50% square wave at the tone frequency (integer divider, 16-bit wrap), EN1/EN2 = charge-pump mode (`buzzer.c`) | main loop (`buzzer_task()`) |
+| PIO0, one SM | GP9 | LED1 FZ2812-0807 RGB LED, SDK ws2812 program at 800kHz, GRB (`led.c`, from X_IV11) | main loop (`led_task()`) |
+| GPIO in, pull-ups | GP22 RTC INT, GP23/24 BMI270 INT1/2, GP25 BMP581 INT | Levels shown on the page; no interrupts configured in the sensors yet | SSI handler |
 | Hardware watchdog | — | Only `watchdog_reboot()` — the reboot after `/reset`, `/flipslot` and a successful upload. No liveness watchdog yet | main loop |
 
-No other GPIOs are configured yet; stdio is off (UART and USB both disabled in
+Pin names: `vario_pins.h`. GP10/GP11 (nPM1300 GPIO0/1) are left as
+inputs. Not connected on VarioV1: GP0, GP1, GP12-17, GP20, GP21, GP26-29,
+SWD. Crystal: the schematic is ambiguous (12 MHz value, 8 MHz part
+number), but working USB proves 12 MHz — the SDK derives USB's 48 MHz from
+an assumed 12 MHz crystal; with 8 MHz everything would run at 2/3 speed
+and USB would never enumerate. Stdio is off (UART and USB both disabled in
 `CMakeLists.txt`). The flash layout needs at least 2MB of flash (Slot B
 ends at 1.5MB); VarioV1 has a W25Q64 (8MB, U8) on QSPI.
 
@@ -61,7 +72,11 @@ With the define it just masks core0's interrupts around the write.
 1. `boot_redirect_maybe_jump()` — literal first line; may jump into the
    other A/B slot and never return (see Boot/update subsystem below).
 2. `stdio_init_all()` — no-op for output (stdio disabled).
-   Then `i2c_bus_init()` — I2C1 on GPIO18/19 — and `sensors_init()`:
+   Then the outputs go to a safe state — `dataflash_init()` (/CS high,
+   SPI0, JEDEC ID read), `buzzer_init()` (EN1/EN2 and DIN low),
+   `led_init()` (PIO, LED off — it keeps its colour across an RP2040
+   reset), `intpins_init()` — then
+   `i2c_bus_init()` — I2C1 on GPIO18/19 — and `sensors_init()`:
    BMI270 config upload + normal mode, BMP581 setup (details below). The
    BMI270 upload blocks ~0.8s (8KB at 100kHz), before USB starts; skipped
    when the chip still reports init_ok from an earlier run (an RP2040
@@ -126,12 +141,22 @@ interface-up would otherwise stall the boot for 3s.
 - `sensors_poll()` — every 100ms: BMI270 12 data bytes + temperature,
   BMP581 6 bytes, RV-3028 7 time registers + status; ~3ms of I2C at
   100kHz (estimate).
+- `pmic_poll()` — every 250ms: nPM1300 status reads, reads the ADC
+  results started by the previous poll, starts the next VBAT + die
+  temperature conversion, counts and clears SW2 (SHPHLD) events.
+- `led_task()` (a frame every 20ms in rainbow mode, else only after a
+  change), `buzzer_task()` (beep end, 10ms sweep steps),
+  `dataflash_task()` (polls BUSY of a running test: erase up to 400ms,
+  program up to 3ms — never blocks).
 
 **HTTP surface:**
 | CGI endpoint | Effect |
 |---|---|
 | `/count` | Click counter +1; replies with `/status.shtml`, so the new value comes back at once |
 | `/countreset` | Click counter = 0; replies with `/status.shtml` |
+| `/led?rgb=RRGGBB&br=0-255&mode=0\|1&order=0\|1` | RGB LED: colour (switches to static), brightness, mode static/rainbow, order GRB/RGB — any subset; replies with `/status.shtml` |
+| `/buzz?mode=0-3&f=Hz&tone=0\|1&beep=ms&sweep=1` | Piezo: mode off/1x/2x/3x and frequency (100-10000Hz) applied first, then tone on/off, a beep (default 200ms, max 5s) or a 400→2000Hz sweep in 1.5s; replies with `/status.shtml` |
+| `/dflash?test=1` | Starts the data flash test (ignored while one runs): erase the last 4KB sector 0x1FF000, check blank, program one 256-byte page (pattern changes per run), read back; replies with `/status.shtml` |
 | `/rtcset?y=&mo=&d=&wd=&h=&mi=&s=` | Writes the PC's local time into the RV-3028 (24h, weekday 0-6 as JS `getDay()`, year 2000-2099, range-checked) and clears PORF; replies with `/status.shtml`. The page sends it at the PC's next full second |
 | `/imurange?acc=0-3&gyr=0-4` | BMI270 ranges, register codes (acc ±2/4/8/16 g, gyr ±2000/1000/500/250/125 °/s); kept across a re-init, lost on reboot; replies with `/status.shtml` |
 | `/reset` | Deferred plain reboot |
@@ -153,6 +178,11 @@ interface-up would otherwise stall the boot for 3s.
 | 10 `imu` | BMI270: `ok,ax,ay,az,gx,gy,gz,temp,acc_code,gyr_code` (g, °/s, °C; temp `--` while invalid; range register codes, see Sensors), `absent`, `failed,<INTERNAL_STATUS hex>`, or `noread` |
 | 11 `baro` | BMP581: `ok,pressure_Pa,temp_C`, `absent`, `failed,<STATUS hex>`, or `noread` |
 | 12 `rtc` | RV-3028: `ok,YYYY-MM-DD HH:MM:SS,weekday,porf` or `absent` |
+| 13 `led` | `mode,brightness,order,RRGGBB` (mode 0 static / 1 rainbow, order 0 GRB / 1 RGB) |
+| 14 `buzz` | `mode,frequency_Hz,playing` (mode 0-3 = off/1x/2x/3x) |
+| 15 `dflash` | `JEDEC(hex6),runs,result` — result `not run`, `running`, `ok,<erase µs>,<program µs>` or `fail,<step>` |
+| 16 `pmic` | `absent` or `ok,vbus_status,ilim,cc_detect,charge_status,charge_error` (hex) `,vbat_mV,die_C,sw2_presses,sw2_down` (ADC fields `--` until the first result) |
+| 17 `intpins` | `rtc,imu1,imu2,baro` levels of GP22-25, 0/1 |
 | 9 `i2cscan` | Every 7-bit address that acknowledged in the last scan (hex, space-separated), `none`, `-` before the first scan, or `bus low (SDA=x SCL=y)` |
 
 `status.shtml` is positional: line N ↔ `ssi_tags[N]` in `X_VARIO.c` ↔
@@ -187,6 +217,16 @@ TCP stack while the device was busy (flash writes, reboots).
   temperature, standard-atmosphere altitude h = 44330.8·(1 − (p/101325
   Pa)^0.190263) m, and a page-side relative altitude with a Zero button.
   RTC — its time, PORF state, RTC minus PC in seconds, "Set from this PC".
+- *Board Test*: five cards. RGB LED — red/green/blue/white/off
+  swatches, any colour, brightness, Static/Rainbow, GRB/RGB (red must show
+  red). Piezo — mode, frequency slider + number, Tone on/Stop, Beep,
+  Sweep. Data flash — JEDEC ID with name (EF4015 = W25Q16JV-IQ/JQ,
+  EF7015 = -IM/JM, 000000/FFFFFF = no answer), test button and result
+  with erase/program times. PMIC — VBUS flags, input current limit, CC
+  detection, charger status (bit names from memory) and error, VBAT, die
+  temperature, SW2 state and press count. Interrupt lines — GP22-25
+  levels. Confirmed on the first board 2026-12-06 (user test): data
+  flash test, SW2 button events, RGB LED, piezo, and all I2C devices.
 - *Firmware*: version, running slot, file selection + client-side UF2
   check, Upload & Flip, Flip Slot, Reset, last upload result, diagnostics.
 - Dark/light theme toggle (saved in `localStorage`).
@@ -358,9 +398,14 @@ release, check `ncm_device.c` and drop this section.
   upper side), LGA solder joints, especially CSB (low + SCK edges latches
   SPI mode until power-off, §5.1) and SDO (low → 0x46, now detected as
   `alt`).
-- **nPM1300 (B1)** — on the same I2C bus; its address isn't verified
-  (datasheet not on file yet), so it has no dot of its own — check that
-  the bus scan shows one extra address.
+- **nPM1300 (B1)** — answers at 0x6B (bus scan). Its product
+  specification is still not on file (Nordic's download refused
+  automated access): `pmic.c` uses the register map from Nordic's
+  Zephyr drivers and only reads (plus ADC triggers and SW2 event clears).
+  Open, needs the PS and the user's decisions: VBUS input current limit
+  (starts low — the review says 100 mA), charger current/termination
+  voltage for the actual cell, NTC setting (R5 is a fixed 10k), RV-3028
+  backup switchover once a battery feeds VBACKUP.
 - **Watchdog** — nothing recovers from a main-loop hang after
   `boot_redirect_confirm_healthy()` has run; the device freezes until
   power-cycled.
@@ -374,6 +419,11 @@ release, check `ncm_device.c` and drop this section.
 | File | Role |
 |---|---|
 | `X_VARIO.c` | `main()`, USB↔lwIP glue, network setup, communication-test counters, CGI and SSI handlers |
+| `vario_pins.h` | VarioV1 pin map (netlist) |
+| `led.c/h`, `ws2812.pio` | RGB LED test driver (from X_IV11; PIO program = Raspberry Pi SDK example, BSD-3-Clause) |
+| `buzzer.c/h` | PAM8904 piezo: PWM tone, charge-pump mode, beep, sweep |
+| `dataflash.c/h` | W25Q16JV: JEDEC ID, non-blocking erase/program/verify test |
+| `pmic.c/h` | nPM1300 read-only monitor; interrupt-line levels |
 | `sensors.c/h` | BMI270 / BMP581 / RV-3028 init and readings, SSI formatting, RTC set. The comment blocks there list every register value with its datasheet page |
 | `bmi270_config.h` | Bosch's 8KB BMI270 config file, extracted unchanged from BMI270_SensorAPI `bmi270.c` v2.86.1 (BSD-3-Clause, notice kept in the file) |
 | `i2c_bus.c/h` | VarioV1 I2C bus: known-device ID checks + full bus scan, formatting for the SSI tags |

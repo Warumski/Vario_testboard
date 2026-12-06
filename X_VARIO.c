@@ -8,6 +8,10 @@
 #include "dns_server.h"
 #include "i2c_bus.h"
 #include "sensors.h"
+#include "led.h"
+#include "buzzer.h"
+#include "dataflash.h"
+#include "pmic.h"
 #include <stdlib.h>
 #include "tusb.h"
 #include "lwip/init.h"
@@ -26,7 +30,9 @@
 // test counter shows that the page and the device are talking to each
 // other (see "Communication test" below), and the I2C bus is checked for
 // the board's barometer, IMU and RTC (i2c_bus.c), whose readings the page
-// shows live (sensors.c).
+// shows live (sensors.c). Test controls for the rest of the board: RGB
+// LED (led.c), piezo (buzzer.c), SPI data flash (dataflash.c), PMIC
+// monitor and interrupt lines (pmic.c). Pin map in vario_pins.h.
 //
 // Single-core: core1 is never started. It stays parked in the boot ROM,
 // which never reads flash — that's why CMakeLists.txt sets
@@ -324,7 +330,51 @@ const char *imurange_cgi_handler(int iIndex, int iNumParams, char *pcParam[], ch
     return "/status.shtml";
 }
 
+// --------------------------------------------------------------------+
+// Board test controls. Each replies with the status, so the page shows
+// the new state at once. Unknown/out-of-range values are ignored.
+//   /led?rgb=RRGGBB&br=0-255&mode=0|1&order=0|1  (any subset)
+//   /buzz?mode=0-3&f=Hz&tone=0|1&beep=ms&sweep=1 (any subset)
+//   /dflash?test=1
+// --------------------------------------------------------------------+
+const char *led_cgi_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
+    (void) iIndex;
+    for (int i = 0; i < iNumParams; i++) {
+        if (strcmp(pcParam[i], "rgb") == 0) led_set_color((uint32_t) strtoul(pcValue[i], NULL, 16));
+        else if (strcmp(pcParam[i], "br") == 0) { int v = atoi(pcValue[i]); if (v >= 0 && v <= 255) led_set_brightness((uint8_t) v); }
+        else if (strcmp(pcParam[i], "mode") == 0) led_set_mode((led_mode_t) atoi(pcValue[i]));
+        else if (strcmp(pcParam[i], "order") == 0) led_set_order((led_order_t) atoi(pcValue[i]));
+    }
+    return "/status.shtml";
+}
+
+const char *buzz_cgi_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
+    (void) iIndex;
+    // mode and frequency first, so "?mode=2&f=3000&beep=200" beeps with them
+    for (int i = 0; i < iNumParams; i++) {
+        if (strcmp(pcParam[i], "mode") == 0) buzzer_set_mode((buzz_mode_t) atoi(pcValue[i]));
+        else if (strcmp(pcParam[i], "f") == 0) buzzer_set_freq((uint32_t) atoi(pcValue[i]));
+    }
+    for (int i = 0; i < iNumParams; i++) {
+        if (strcmp(pcParam[i], "tone") == 0) buzzer_tone(atoi(pcValue[i]) != 0);
+        else if (strcmp(pcParam[i], "beep") == 0) buzzer_beep((uint32_t) atoi(pcValue[i]));
+        else if (strcmp(pcParam[i], "sweep") == 0) buzzer_sweep();
+    }
+    return "/status.shtml";
+}
+
+const char *dflash_cgi_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
+    (void) iIndex;
+    for (int i = 0; i < iNumParams; i++) {
+        if (strcmp(pcParam[i], "test") == 0 && atoi(pcValue[i]) == 1) dataflash_start_test();
+    }
+    return "/status.shtml";
+}
+
 static const tCGI cgi_handlers[] = {
+    {"/led", led_cgi_handler},
+    {"/buzz", buzz_cgi_handler},
+    {"/dflash", dflash_cgi_handler},
     {"/rtcset", rtcset_cgi_handler},
     {"/imurange", imurange_cgi_handler},
     {"/count", count_cgi_handler},
@@ -343,7 +393,7 @@ static const tCGI cgi_handlers[] = {
 // to 8 characters (LWIP_HTTPD_MAX_TAG_NAME_LEN); a longer one silently
 // never matches.
 // --------------------------------------------------------------------+
-static const char *ssi_tags[] = { "fwver", "slot", "peek", "flag", "upload", "uptime", "polls", "clicks", "i2c", "i2cscan", "imu", "baro", "rtc" };
+static const char *ssi_tags[] = { "fwver", "slot", "peek", "flag", "upload", "uptime", "polls", "clicks", "i2c", "i2cscan", "imu", "baro", "rtc", "led", "buzz", "dflash", "pmic", "intpins" };
 
 static u16_t ssi_handler(int iIndex, char *pcInsert, int iInsertLen) {
     switch (iIndex) {
@@ -388,6 +438,16 @@ static u16_t ssi_handler(int iIndex, char *pcInsert, int iInsertLen) {
             return (u16_t) sensors_format_baro(pcInsert, (size_t) iInsertLen);
         case 12: // rtc — RV-3028 time + PORF
             return (u16_t) sensors_format_rtc(pcInsert, (size_t) iInsertLen);
+        case 13: // led — "mode,brightness,order,RRGGBB" (led.c)
+            return (u16_t) led_format_status(pcInsert, iInsertLen);
+        case 14: // buzz — "mode,freq,playing" (buzzer.c)
+            return (u16_t) buzzer_format_status(pcInsert, iInsertLen);
+        case 15: // dflash — "JEDEC,runs,result" (dataflash.c)
+            return (u16_t) dataflash_format_status(pcInsert, iInsertLen);
+        case 16: // pmic — nPM1300 monitor (pmic.c)
+            return (u16_t) pmic_format_status(pcInsert, iInsertLen);
+        case 17: // intpins — GP22-25 levels "rtc,imu1,imu2,baro"
+            return (u16_t) intpins_format_status(pcInsert, iInsertLen);
         default:
             return 0;
     }
@@ -401,6 +461,12 @@ int main() {
 
     stdio_init_all(); // no-op for output: UART and USB stdio are both disabled (see CMakeLists.txt)
 
+    // Outputs to a safe state first: data flash /CS high (no pull-up on
+    // the board), piezo EN1/EN2 + DIN low, LED off.
+    dataflash_init();
+    buzzer_init();
+    led_init();
+    intpins_init();
     i2c_bus_init();
     sensors_init(); // BMI270 config upload blocks ~0.8s here (before USB starts)
 
@@ -426,6 +492,8 @@ int main() {
     absolute_time_t next_i2c_scan_at = make_timeout_time_ms(1000);
     // Sensor readings at 10Hz — the page's poll rate.
     absolute_time_t next_sensor_poll_at = make_timeout_time_ms(100);
+    // nPM1300 monitor at 4Hz (each poll reads the ADC started by the previous one)
+    absolute_time_t next_pmic_poll_at = make_timeout_time_ms(250);
 
     while (true) {
         tud_task();             // TinyUSB device stack
@@ -454,6 +522,13 @@ int main() {
             sensors_poll();
             next_sensor_poll_at = make_timeout_time_ms(100);
         }
+        if (time_reached(next_pmic_poll_at)) {
+            pmic_poll();
+            next_pmic_poll_at = make_timeout_time_ms(250);
+        }
+        led_task();       // LED frames (rainbow) / changes
+        buzzer_task();    // ends beeps, steps the sweep
+        dataflash_task(); // advances a running erase/program/verify test
     }
 
     return 0;

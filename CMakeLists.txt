@@ -57,6 +57,10 @@ function(x_vario_add_slot_target NAME SLOT_ID FLASH_ORIGIN FLASH_LENGTH OTHER_SL
         dns_server.c
         i2c_bus.c
         sensors.c
+        led.c
+        buzzer.c
+        dataflash.c
+        pmic.c
     )
 
     pico_set_program_name(${NAME} "${NAME}")
@@ -91,6 +95,9 @@ function(x_vario_add_slot_target NAME SLOT_ID FLASH_ORIGIN FLASH_LENGTH OTHER_SL
         hardware_watchdog # watchdog_reboot() for /reset, /flipslot and after an upload
         hardware_flash
         hardware_i2c      # VarioV1 sensor bus (i2c_bus.c)
+        hardware_pio      # RGB LED (led.c, ws2812.pio)
+        hardware_pwm      # piezo tone (buzzer.c)
+        hardware_spi      # data flash (dataflash.c)
         pico_flash        # flash_safe_execute() for the upload and the A/B flag writes
         pico_multicore    # only multicore_reset_core1() before an A/B jump (boot_redirect.c)
         pico_lwip_http
@@ -98,6 +105,12 @@ function(x_vario_add_slot_target NAME SLOT_ID FLASH_ORIGIN FLASH_LENGTH OTHER_SL
         tinyusb_board
         pico_lwip_nosys   # Provides arch/cc.h and lwIP system stubs
         pico_lwip         # <-- Adds lwIP include paths (lwip/init.h, etc.)
+    )
+
+    # ws2812.pio.h for the RGB LED — per-target OUTPUT_DIR, since the
+    # default is shared by both slot targets and would collide.
+    pico_generate_pio_header(${NAME} ${CMAKE_CURRENT_LIST_DIR}/ws2812.pio
+        OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/${NAME}_pio_generated
     )
 
     # Per-target flash origin override. Deliberately NOT using
