@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>X_VARIO</title>
+  <!-- lwIP's httpd sends no Cache-Control headers, so browsers can serve a
+       stale cached copy of this page across firmware updates otherwise. -->
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+  <meta http-equiv="Pragma" content="no-cache">
+  <meta http-equiv="Expires" content="0">
+  <!-- Applies a saved light-theme choice before first paint, so the page
+       doesn't flash dark-then-light on load. Default (no attribute, or
+       localStorage unavailable/empty) stays dark — matches :root below. -->
+  <script>
+    (function () {
+      try {
+        if (localStorage.getItem('theme') === 'light') {
+          document.documentElement.setAttribute('data-theme', 'light');
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <style>
+    :root {
+      /* Tells the browser to render its own native chrome (scrollbars,
+         the file-picker button, etc.) in its dark variant too. */
+      color-scheme: dark;
+      --bg: #121212;
+      --surface: #1e1e1e;
+      --surface-hover: #2a2a2a;
+      --text: #e8e8e8;
+      --text-muted: #999;
+      --accent: #4fa3ff;
+      --border: #3a3a3a;
+      --ok: #43a047;
+      --bad: #e53935;
+    }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #ffffff;
+      --surface: #f0f0f0;
+      --surface-hover: #e2e2e2;
+      --text: #1a1a1a;
+      --text-muted: #666;
+      --accent: #1a73e8;
+      --border: #d0d0d0;
+      --ok: #2e7d32;
+      --bad: #c62828;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      max-width: 700px;
+      margin: 0 auto;
+      padding: 16px 16px 40px;
+    }
+
+    h3 {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 4px;
+      margin-top: 28px;
+    }
+
+    .pageHeader {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 4px;
+    }
+    .pageHeader h2 { margin: 0; }
+    #themeToggle {
+      font-size: 16px;
+      line-height: 1;
+      padding: 4px 10px;
+    }
+
+    /* appearance:auto keeps the browser's native button chrome even with
+       a custom background-color — without it most browsers fall back to
+       a plain flat box. */
+    button {
+      -webkit-appearance: button;
+      appearance: auto;
+      background-color: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 6px 14px;
+      cursor: pointer;
+    }
+    button:hover { background-color: var(--surface-hover); }
+    button:disabled { opacity: 0.5; cursor: default; }
+
+    /* Styled to match <button> — see the file input's comment for why
+       this is a <label> and not a button + JS .click() proxy. */
+    label.fileBtn {
+      display: inline-block;
+      -webkit-appearance: button;
+      appearance: auto;
+      background-color: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 6px 14px;
+      cursor: pointer;
+    }
+    label.fileBtn:hover { background-color: var(--surface-hover); }
+
+    .buttonRow {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    /* Tight status/diagnostic lines — several small pieces of feedback
+       stacked instead of each getting a full-size paragraph. JS sets
+       some of these via .style.color (red/green results). */
+    .statusLine {
+      margin: 3px 0;
+      font-size: 13px;
+      color: var(--text-muted);
+      overflow-wrap: anywhere;
+    }
+
+    /* Communication test: a row of framed numbers. */
+    .tiles {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 10px;
+      margin: 12px 0;
+    }
+    .tile {
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px 12px;
+      background: var(--surface);
+    }
+    .tileLabel {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .tileValue {
+      font-size: 24px;
+      font-variant-numeric: tabular-nums;
+      margin: 2px 0;
+    }
+    .tileSub {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .linkState {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 14px;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .dot.ok  { background: var(--ok); }
+    .dot.bad { background: var(--bad); }
+
+    /* I2C Bus: one row per known device — dot, name, part + address,
+       and the ID-check result. Wraps onto two lines on narrow screens. */
+    .devList {
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--surface);
+      padding: 6px 12px;
+      margin: 12px 0;
+    }
+    .devRow {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      column-gap: 10px;
+      row-gap: 2px;
+      padding: 5px 0;
+      font-size: 14px;
+    }
+    .devRow + .devRow { border-top: 1px solid var(--border); }
+    .devName { min-width: 80px; font-weight: 600; }
+    .devPart { min-width: 170px; color: var(--text-muted); font-size: 13px; }
+    .devInfo { color: var(--text-muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body>
+  <div class="pageHeader">
+    <h2>X_VARIO</h2>
+    <button type="button" id="themeToggle" onclick="toggleTheme()" aria-label="Toggle light/dark theme"></button>
+  </div>
+
+  <h3>Communication Test</h3>
+  <p class="linkState"><span class="dot" id="linkDot"></span><span id="linkText">connecting...</span></p>
+  <div class="tiles">
+    <div class="tile">
+      <div class="tileLabel">Device uptime</div>
+      <div class="tileValue" id="uptime">--</div>
+      <div class="tileSub">read from the device on every poll</div>
+    </div>
+    <div class="tile">
+      <div class="tileLabel">Status polls</div>
+      <div class="tileValue" id="devPolls">--</div>
+      <div class="tileSub">device served &middot; page got <span id="pagePolls">0</span>, failed <span id="pageFails">0</span></div>
+    </div>
+    <div class="tile">
+      <div class="tileLabel">Click counter (on the device)</div>
+      <div class="tileValue" id="clicks">--</div>
+      <div class="buttonRow">
+        <button type="button" onclick="sendCount('/count')">+1</button>
+        <button type="button" onclick="sendCount('/countreset')">Reset</button>
+      </div>
+    </div>
+  </div>
+  <p class="statusLine">Round trip: <span id="rtt">--</span> ms (last), <span id="rttAvg">--</span> ms (average of the last 20)</p>
+
+  <h3>I2C Bus</h3>
+  <!-- One row per known device, same order as the "i2c" status field
+       (i2c_bus.c known_devs[]). Green = answered with the right chip ID,
+       red = no answer or a wrong ID, grey = not scanned yet. -->
+  <div class="devList">
+    <div class="devRow"><span class="dot" id="devDot0"></span><span class="devName">Barometer</span><span class="devPart">BMP581 (U3) &middot; 0x47</span><span class="devInfo" id="devInfo0">--</span></div>
+    <div class="devRow"><span class="dot" id="devDot1"></span><span class="devName">IMU</span><span class="devPart">BMI270 (U4) &middot; 0x68</span><span class="devInfo" id="devInfo1">--</span></div>
+    <div class="devRow"><span class="dot" id="devDot2"></span><span class="devName">RTC</span><span class="devPart">RV-3028-C7 (U1) &middot; 0x52</span><span class="devInfo" id="devInfo2">--</span></div>
+  </div>
+  <p class="statusLine">Bus scan (I2C1, GPIO18 SDA / GPIO19 SCL, once a second) — addresses that answered: <span id="i2cScan">--</span></p>
+
+  <h3>Firmware</h3>
+  <p>Version <span id="fwver">--</span> — running Slot <span id="slot">--</span></p>
+  <div class="buttonRow">
+    <!-- Native file inputs treat their whole control (button chrome AND
+         the filename label next to it) as one click target — no CSS can
+         split that apart. Hidden here; a <label for="swFile"> opens it
+         instead — native label-to-control activation, not a JS .click()
+         proxy, which some restricted mobile WebViews (Android's own
+         captive-portal sign-in browser included) silently block. -->
+    <input type="file" id="swFile" accept=".uf2" onchange="selectFirmwareFile()" style="display:none">
+    <label for="swFile" class="fileBtn"
+           title="Select the combined X_VARIO.uf2 release file — it contains both slots' builds; this page picks out the part meant for whichever slot isn't currently running.">Choose File</label>
+    <button type="button" id="uploadBtn" disabled onclick="uploadFirmware()">Upload &amp; Flip</button>
+    <button type="button" onclick="flipSlot()">Flip Slot</button>
+    <button type="button" onclick="resetDevice()">Reset</button>
+  </div>
+  <p class="statusLine" id="swFileName">No file chosen</p>
+  <p class="statusLine" id="swStatus">No file selected</p>
+  <p class="statusLine" id="swVersion"></p>
+  <p class="statusLine">Last upload: <span id="uploadResult">--</span></p>
+  <p class="statusLine" id="flipStatus"></p>
+  <p class="statusLine" id="resetStatus"></p>
+  <p class="statusLine">Diagnostics — other slot: <span id="peek">--</span> &nbsp; boot flag: <span id="flag">--</span></p>
+
+  <script>
+    // Theme toggle: the head-of-page <script> already applied any saved
+    // choice (before first paint); this keeps the button's icon in sync
+    // and handles clicks. Unicode symbols via fromCharCode, so the file
+    // itself stays plain ASCII in its script.
+    var SUN_ICON = String.fromCharCode(0x2600);  // shown in dark mode — click to go light
+    var MOON_ICON = String.fromCharCode(0x263E); // shown in light mode — click to go dark
+
+    function currentTheme() {
+      return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+    }
+
+    function setThemeIcon(theme) {
+      document.getElementById('themeToggle').textContent = (theme === 'light') ? MOON_ICON : SUN_ICON;
+    }
+
+    function toggleTheme() {
+      var next = (currentTheme() === 'light') ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', next);
+      try { localStorage.setItem('theme', next); } catch (e) {}
+      setThemeIcon(next);
+    }
+
+    setThemeIcon(currentTheme());
+
+    // --- SW update: parses a .uf2 client-side, picks out just the blocks
+    // for whichever slot isn't currently running, and uploads only that
+    // portion. See https://github.com/microsoft/uf2 for the format, and
+    // flash_upload.h for the server side of this (which re-validates
+    // everything independently — this client-side pass is a fast first
+    // check, not the safety boundary).
+    var UF2_BLOCK_SIZE = 512;
+    var UF2_MAGIC_START0 = 0x0A324655;
+    var UF2_MAGIC_START1 = 0x9E5D5157;
+    var UF2_MAGIC_END = 0x0AB16F30;
+    var UF2_FLAG_FAMILY_ID_PRESENT = 0x00002000;
+    var RP2040_FAMILY_ID = 0xe48bff56;
+    // Must match FIRMWARE_INFO_MAGIC in X_VARIO.c
+    var FW_INFO_MAGIC = 0x46574931;
+
+    // Flash layout — must match the ORIGIN/LENGTH values
+    // x_vario_add_slot_target() is called with in CMakeLists.txt. If the
+    // layout ever changes, update both places together.
+    var SLOT_A_ORIGIN = 0x10000000;
+    var SLOT_B_ORIGIN = 0x10100000;
+    var SLOT_LENGTH = 0x00080000;
+
+    function readU32(buf, offset) {
+      return (buf[offset] | (buf[offset + 1] << 8) | (buf[offset + 2] << 16) | (buf[offset + 3] << 24)) >>> 0;
+    }
+
+    // Walks every 512-byte UF2 block, validating its markers and chip
+    // family. Does NOT assume a single target address — the combined
+    // release file contains two independent sub-images (one per slot)
+    // concatenated together, so each block keeps its own target address
+    // for filterBlocksForRange() to sort out.
+    function parseUf2Blocks(buf) {
+      if (buf.length === 0 || (buf.length % UF2_BLOCK_SIZE) !== 0) {
+        return { ok: false, reason: 'file size is not a multiple of 512 bytes — not a valid UF2 file' };
+      }
+
+      var fileBlockCount = buf.length / UF2_BLOCK_SIZE;
+      var blocks = [];
+
+      for (var i = 0; i < fileBlockCount; i++) {
+        var off = i * UF2_BLOCK_SIZE;
+        var magic0 = readU32(buf, off);
+        var magic1 = readU32(buf, off + 4);
+        var flags = readU32(buf, off + 8);
+        var targetAddr = readU32(buf, off + 12);
+        var payloadSize = readU32(buf, off + 16);
+        var blockNo = readU32(buf, off + 20);
+        var numBlocks = readU32(buf, off + 24);
+        var familyId = readU32(buf, off + 28);
+        var magicEnd = readU32(buf, off + UF2_BLOCK_SIZE - 4);
+
+        if (magic0 !== UF2_MAGIC_START0 || magic1 !== UF2_MAGIC_START1 || magicEnd !== UF2_MAGIC_END) {
+          return { ok: false, reason: 'block ' + i + ' has invalid UF2 markers — not a UF2 file, or it is corrupted' };
+        }
+        if ((flags & UF2_FLAG_FAMILY_ID_PRESENT) !== 0 && familyId !== RP2040_FAMILY_ID) {
+          return { ok: false, reason: 'wrong chip family (block ' + i + ') — this UF2 is not built for RP2040' };
+        }
+
+        blocks.push({
+          blockNo: blockNo,
+          numBlocks: numBlocks,
+          targetAddr: targetAddr,
+          payload: buf.slice(off + 32, off + 32 + payloadSize),
+          raw: buf.slice(off, off + UF2_BLOCK_SIZE)
+        });
+      }
+
+      return { ok: true, blocks: blocks };
+    }
+
+    // Picks out just the blocks targeting [origin, origin+length) — the
+    // sub-image for one specific slot within a combined (both-slots) file
+    // — sorted into address order regardless of where they sat in the file.
+    function filterBlocksForRange(blocks, origin, length) {
+      var matched = blocks.filter(function (b) {
+        return b.targetAddr >= origin && b.targetAddr < origin + length;
+      });
+      matched.sort(function (a, b) { return a.targetAddr - b.targetAddr; });
+      return matched;
+    }
+
+    function reassembleImage(matchedBlocks) {
+      var totalLen = 0;
+      for (var i = 0; i < matchedBlocks.length; i++) totalLen += matchedBlocks[i].payload.length;
+      var image = new Uint8Array(totalLen);
+      var pos = 0;
+      for (var j = 0; j < matchedBlocks.length; j++) {
+        image.set(matchedBlocks[j].payload, pos);
+        pos += matchedBlocks[j].payload.length;
+      }
+      return image;
+    }
+
+    function writeU32(buf, offset, value) {
+      buf[offset] = value & 0xFF;
+      buf[offset + 1] = (value >>> 8) & 0xFF;
+      buf[offset + 2] = (value >>> 16) & 0xFF;
+      buf[offset + 3] = (value >>> 24) & 0xFF;
+    }
+
+    // Concatenates the original 512-byte UF2 blocks (not the reassembled
+    // payload) — this is what actually gets POSTed, so the device can
+    // independently re-validate real UF2 block structure rather than
+    // trusting bytes the browser already unwrapped. Only block_no and
+    // num_blocks are rewritten, to 0..n-1 and n: the combined release
+    // file numbers both slots as one image (ConcatUf2.py — needed for
+    // BOOTSEL), while the device expects one complete image starting at
+    // block 0 (flash_upload.c).
+    function concatRawBlocks(matchedBlocks) {
+      var out = new Uint8Array(matchedBlocks.length * UF2_BLOCK_SIZE);
+      var pos = 0;
+      for (var i = 0; i < matchedBlocks.length; i++) {
+        out.set(matchedBlocks[i].raw, pos);
+        writeU32(out, pos + 20, i);                     // block_no
+        writeU32(out, pos + 24, matchedBlocks.length);  // num_blocks
+        pos += UF2_BLOCK_SIZE;
+      }
+      return out;
+    }
+
+    // firmware_info_t isn't pinned to a fixed flash offset, so scan for
+    // its magic instead. Layout must match X_VARIO.c:
+    // magic(4) + version_epoch(4) + version_str(24).
+    //
+    // A bare 4-byte magic match isn't enough on its own — a coincidental
+    // match elsewhere in the compiled code/data does happen. Also
+    // requiring the following 4 bytes to look like a plausible recent
+    // Unix timestamp cuts the false-positive rate enormously.
+    var FW_EPOCH_MIN = 1700000000; // ~Nov 2023
+    var FW_EPOCH_MAX = 2000000000; // ~May 2033
+
+    function findFirmwareVersion(image) {
+      for (var i = 0; i + 32 <= image.length; i++) {
+        if (readU32(image, i) === FW_INFO_MAGIC) {
+          var epoch = readU32(image, i + 4);
+          if (epoch < FW_EPOCH_MIN || epoch > FW_EPOCH_MAX) continue; // false positive — keep looking
+          var strBytes = image.slice(i + 8, i + 8 + 24);
+          var str = '';
+          for (var c = 0; c < strBytes.length; c++) {
+            if (strBytes[c] === 0) break;
+            str += String.fromCharCode(strBytes[c]);
+          }
+          return str;
+        }
+      }
+      return null;
+    }
+
+    // Raw UF2 blocks for the currently-selected, validated file, ready to
+    // POST — set by selectFirmwareFile(), sent by uploadFirmware(), and
+    // cleared whenever the selection changes or becomes invalid.
+    var pendingUploadBytes = null;
+
+    function selectFirmwareFile() {
+      var statusEl = document.getElementById('swStatus');
+      var versionEl = document.getElementById('swVersion');
+      var uploadBtn = document.getElementById('uploadBtn');
+      var file = document.getElementById('swFile').files[0];
+      document.getElementById('swFileName').textContent = file ? file.name : 'No file chosen';
+      versionEl.textContent = '';
+      uploadBtn.disabled = true;
+      pendingUploadBytes = null;
+
+      if (!file) {
+        statusEl.textContent = 'No file selected';
+        statusEl.style.color = '';
+        return;
+      }
+      if (currentSlot !== 'A' && currentSlot !== 'B') {
+        statusEl.textContent = 'NOK — the running slot is not known yet (no reply from the device so far)';
+        statusEl.style.color = 'red';
+        return;
+      }
+
+      statusEl.textContent = 'Checking...';
+      statusEl.style.color = '';
+
+      var reader = new FileReader();
+      reader.onload = function () {
+        var buf = new Uint8Array(reader.result);
+        var result = parseUf2Blocks(buf);
+        if (!result.ok) {
+          statusEl.textContent = 'NOK — ' + result.reason;
+          statusEl.style.color = 'red';
+          return;
+        }
+
+        var targetSlot = (currentSlot === 'A') ? 'B' : 'A';
+        var otherOrigin = (currentSlot === 'A') ? SLOT_B_ORIGIN : SLOT_A_ORIGIN;
+        var matched = filterBlocksForRange(result.blocks, otherOrigin, SLOT_LENGTH);
+        if (matched.length === 0) {
+          statusEl.textContent = 'NOK — this file has no build for the currently inactive slot (Slot ' + targetSlot + ')';
+          statusEl.style.color = 'red';
+          return;
+        }
+
+        var image = reassembleImage(matched);
+        var version = findFirmwareVersion(image);
+        statusEl.textContent = 'OK — valid build for Slot ' + targetSlot;
+        statusEl.style.color = 'green';
+        versionEl.textContent = version
+          ? ('Selected SW version: ' + version)
+          : 'Selected SW version: unknown (no version descriptor found)';
+
+        pendingUploadBytes = concatRawBlocks(matched);
+        uploadBtn.disabled = false;
+      };
+      reader.onerror = function () {
+        statusEl.textContent = 'NOK — could not read the file';
+        statusEl.style.color = 'red';
+      };
+      reader.readAsArrayBuffer(file);
+    }
+
+    function uploadFirmware() {
+      if (!pendingUploadBytes) return;
+      var targetSlot = (currentSlot === 'A') ? 'B' : 'A';
+      if (!confirm('Write this into Slot ' + targetSlot + ' and reboot into it if the write succeeds?')) {
+        return;
+      }
+
+      var statusEl = document.getElementById('swStatus');
+      statusEl.textContent = 'Uploading...';
+      statusEl.style.color = '';
+      document.getElementById('uploadBtn').disabled = true;
+
+      fetch('/upload', { method: 'POST', body: pendingUploadBytes, cache: 'no-store' })
+        .then(function () {
+          statusEl.textContent = 'Upload sent — see "Last upload" below.';
+        })
+        .catch(function () {
+          statusEl.textContent = 'Upload request failed (connection dropped?)';
+          statusEl.style.color = 'red';
+        });
+    }
+
+    function resetDevice() {
+      if (!confirm('Reset the device now? The connection will drop for a few seconds while it reboots and re-enumerates.')) {
+        return;
+      }
+      document.getElementById('resetStatus').textContent = 'Rebooting — reconnect in a few seconds...';
+      fetch('/reset', { cache: 'no-store' });
+    }
+
+    function flipSlot() {
+      if (!confirm('Flip the A/B slot flag and reboot into the other slot now?')) {
+        return;
+      }
+      document.getElementById('flipStatus').textContent = 'Switching slots — reconnect in a few seconds...';
+      fetch('/flipslot', { cache: 'no-store' });
+    }
+
+    // --- Communication test -------------------------------------------
+
+    // Tracked separately from the DOM text so selectFirmwareFile() can
+    // read it without re-parsing the page — set on every status reply.
+    var currentSlot = '--';
+
+    var pagePolls = 0;  // status replies this page received and parsed
+    var pageFails = 0;  // polls that failed or timed out
+    var rttHistory = [];
+    var RTT_HISTORY_LEN = 20;
+
+    // Overwriting a text node while the user has part of it selected
+    // destroys that selection — this runs 10x/second, so only write when
+    // the value actually differs.
+    function setTextIfChanged(id, text) {
+      var el = document.getElementById(id);
+      if (el.textContent !== text) el.textContent = text;
+    }
+
+    function formatUptime(msText) {
+      var ms = parseInt(msText, 10);
+      if (isNaN(ms)) return '--';
+      var totalS = Math.floor(ms / 1000);
+      var h = Math.floor(totalS / 3600);
+      var m = Math.floor((totalS % 3600) / 60);
+      var s = totalS % 60;
+      var tenths = Math.floor((ms % 1000) / 100);
+      return h + ':' + (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s + '.' + tenths;
+    }
+
+    function setLink(ok, text) {
+      document.getElementById('linkDot').className = 'dot ' + (ok ? 'ok' : 'bad');
+      setTextIfChanged('linkText', text);
+    }
+
+    // Every reply from status.shtml (the regular poll, and the replies to
+    // /count and /countreset, which serve the same file) goes through
+    // here. Line order must match status.shtml and ssi_tags[] in X_VARIO.c.
+    function handleStatus(t, rttMs) {
+      var lines = t.split(/\r?\n/);
+      if (lines.length < 10) throw new Error('short status reply');
+      pagePolls++;
+
+      setTextIfChanged('fwver', lines[0]);
+      currentSlot = lines[1];
+      setTextIfChanged('slot', lines[1]);
+      setTextIfChanged('peek', lines[2]);
+      setTextIfChanged('flag', lines[3]);
+      setTextIfChanged('uploadResult', lines[4]);
+      setTextIfChanged('uptime', formatUptime(lines[5]));
+      setTextIfChanged('devPolls', lines[6]);
+      setTextIfChanged('clicks', lines[7]);
+      updateI2cDevices(lines[8]);
+      setTextIfChanged('i2cScan', lines[9]);
+
+      setTextIfChanged('pagePolls', String(pagePolls));
+      rttHistory.push(rttMs);
+      if (rttHistory.length > RTT_HISTORY_LEN) rttHistory.shift();
+      var sum = 0;
+      for (var i = 0; i < rttHistory.length; i++) sum += rttHistory[i];
+      setTextIfChanged('rtt', String(Math.round(rttMs)));
+      setTextIfChanged('rttAvg', String(Math.round(sum / rttHistory.length)));
+      setLink(true, 'connected');
+    }
+
+    // "i2c" status field: "state,id;state,id;state,id" in the row order
+    // above. state: "-" not scanned, "ok", "nak" (no answer), "badid"
+    // (answered, wrong chip ID), "alt" (answers only at the other strap
+    // address); id: the ID register read, hex, or "--" ("<id>@<addr>" for alt).
+    // The expected IDs are listed here only for the text — the device
+    // does the check (i2c_bus.c).
+    var I2C_EXPECT = [
+      { reg: '0x01', id: '50' },  // BMP581 CHIP_ID
+      { reg: '0x00', id: '24' },  // BMI270 CHIP_ID
+      { reg: '0x28', id: null }   // RV-3028 ID (factory value, not checked)
+    ];
+    var lastI2cText = null;
+
+    function updateI2cDevices(text) {
+      if (text === lastI2cText) return;
+      lastI2cText = text;
+      var devs = (text || '').split(';');
+      for (var i = 0; i < I2C_EXPECT.length; i++) {
+        var f = (devs[i] || '-,--').split(',');
+        var state = f[0], id = f[1] || '--';
+        var exp = I2C_EXPECT[i];
+        var dot = 'dot', info;
+        if (state === 'ok') {
+          dot = 'dot ok';
+          info = exp.id ? ('ID ' + id + ' ok') : ('answers, ID reg ' + exp.reg + ' = ' + id);
+        } else if (state === 'badid') {
+          dot = 'dot bad';
+          info = 'answers, but ID is ' + id + ' (expected ' + exp.id + ')';
+        } else if (state === 'alt') {
+          // id is "<id>@<address>": answered only at its other strap address
+          var at = id.split('@');
+          dot = 'dot bad';
+          info = 'no answer here, but answers at 0x' + (at[1] || '?') + ' (ID ' + at[0] + ') — address strap (SDO) reads the other level';
+        } else if (state === 'nak') {
+          dot = 'dot bad';
+          info = 'no answer';
+        } else {
+          info = 'not scanned yet';
+        }
+        document.getElementById('devDot' + i).className = dot;
+        setTextIfChanged('devInfo' + i, info);
+      }
+    }
+
+    function fetchStatus(url) {
+      var ctrl = new AbortController();
+      var timeout = setTimeout(function () { ctrl.abort(); }, STATUS_TIMEOUT_MS);
+      var started = performance.now();
+      return fetch(url, { cache: 'no-store', signal: ctrl.signal })
+        .then(function (r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.text();
+        })
+        .then(function (t) { handleStatus(t, performance.now() - started); })
+        .catch(function () {
+          pageFails++;
+          setTextIfChanged('pageFails', String(pageFails));
+          setLink(false, 'no reply from the device');
+        })
+        .then(function () { clearTimeout(timeout); });
+    }
+
+    function sendCount(url) {
+      fetchStatus(url);
+    }
+
+    // Each poll schedules the next one only after it has finished
+    // (setTimeout at the end, not setInterval) — while the device is busy
+    // (flash writes during an upload, a reboot), fixed-interval polling
+    // piles up overlapping requests on its small TCP stack. The 2s abort
+    // keeps one lost request from stopping the updates altogether.
+    var STATUS_POLL_MS = 100;
+    var STATUS_TIMEOUT_MS = 2000;
+
+    function updateStatus() {
+      fetchStatus('/status.shtml').then(function () {
+        setTimeout(updateStatus, STATUS_POLL_MS);
+      });
+    }
+    updateStatus(); // starts the self-rescheduling ~10Hz poll
+  </script>
+</body>
+</html>
