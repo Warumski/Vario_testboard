@@ -2,6 +2,10 @@
 #include "pico/stdlib.h"
 #include "i2c_bus.h"
 #include "sensors.h"
+#include "vario.h"
+#include "imu_vert.h"
+#include "acc_cal.h"
+#include "vario_pins.h"
 #include "bmi270_config.h"
 
 // ====================================================================+
@@ -17,7 +21,9 @@
 //      acc x/y/z then gyr x/y/z, each LSB first (p.78)
 // The config is loaded in 64-byte chunks: INIT_ADDR_0/1 (0x5B/0x5C) take
 // the chunk's offset in bytes/2 before each burst (pp.112-113).
-// Ranges (selectable from the page, lowest at boot):
+// Ranges (selectable from the page; at boot +-8g / +-1000dps — wide
+// enough that turning the board by hand doesn't clip, which would
+// corrupt the vario's "up" estimate, imu_vert.c):
 //   ACC_RANGE 0x41 (p.102): 0 = +-2g, 1 = +-4g, 2 = +-8g (reset), 3 = +-16g
 //     -> 32768 / full scale = 16384 / 8192 / 4096 / 2048 LSB/g
 //   GYR_RANGE 0x43 (p.103): 0 = +-2000 (reset), 1 = +-1000, 2 = +-500,
@@ -41,8 +47,9 @@
 #define BMI_REG_PWR_CTRL     0x7D
 #define BMI_CHIP_ID          0x24
 #define BMI_INIT_CHUNK       64     // = I2C_BUS_MAX_WRITE
-#define BMI_ACC_RANGE_BOOT   0      // +-2g, the lowest
-#define BMI_GYR_RANGE_BOOT   4      // +-125dps, the lowest
+#define BMI_ACC_RANGE_BOOT   2      // +-8g: 0.24mg/LSB, well below the ~1mg noise per sample
+#define BMI_GYR_RANGE_BOOT   1      // +-1000dps: 0.03dps/LSB
+#define BMI_SAT_RAW          32700  // |raw| at or above: axis at its range limit
 #define BMI_MAX_LOADS        3      // config uploads per boot (each blocks ~0.8s)
 
 typedef enum { SNS_ABSENT, SNS_FAILED, SNS_OK } sns_state_t;
@@ -118,19 +125,31 @@ static void bmi270_init(void) {
 
 static int16_t le16(const uint8_t *p) { return (int16_t) ((uint16_t) p[0] | ((uint16_t) p[1] << 8)); }
 
-static void bmi270_poll(void) {
+void sensors_imu_task(void) {
     if (imu_state != SNS_OK) return;
-    uint8_t d[12], t[2];
+    uint8_t d[12];
     if (!i2c_bus_read(I2C_ADDR_BMI270, BMI_REG_DATA_8, d, sizeof(d))) {
         imu_valid = false;
         return;
     }
+    uint32_t now = time_us_32();
     float acc_lsb_per_g = 32768.0f / acc_range_g[imu_acc_range];
+    bool sat = false;
     for (int i = 0; i < 3; i++) {
-        imu_acc[i] = le16(&d[2 * i]) / acc_lsb_per_g;
-        imu_gyr[i] = le16(&d[6 + 2 * i]) / gyr_lsb_per_dps[imu_gyr_range];
+        int16_t ra = le16(&d[2 * i]), rg = le16(&d[6 + 2 * i]);
+        if (ra >= BMI_SAT_RAW || ra <= -BMI_SAT_RAW || rg >= BMI_SAT_RAW || rg <= -BMI_SAT_RAW) sat = true;
+        imu_acc[i] = ra / acc_lsb_per_g;
+        imu_gyr[i] = rg / gyr_lsb_per_dps[imu_gyr_range];
     }
+    acc_cal_feed(imu_acc, imu_gyr); // calibration captures use the raw values
+    acc_cal_apply(imu_acc);         // everything else sees calibrated ones
     imu_valid = true;
+    imu_vert_add_sample(now, imu_acc, imu_gyr, sat);
+}
+
+static void bmi270_read_temp(void) {
+    if (imu_state != SNS_OK) return;
+    uint8_t t[2];
     imu_temp_valid = false;
     if (i2c_bus_read(I2C_ADDR_BMI270, BMI_REG_TEMPERATURE, t, sizeof(t))) {
         int16_t raw = le16(t);
@@ -167,27 +186,50 @@ bool sensors_imu_set_range(int acc_code, int gyr_code) {
 //   OSR_CONFIG 0x36 = 0x60: press_en, osr_p x16, osr_t x1 (p.64) —
 //   0.21Pa typ. RMS noise (table 9, p.19); max ODR for x16/x1 is 80Hz
 //   (table 7, p.17).
-//   ODR_CONFIG 0x37 = 0xDD: deep_dis, odr 0x17 = 10Hz, pwr_mode 01 =
+//   ODR_CONFIG 0x37 = 0xBD: deep_dis, odr 0x0F = 50Hz, pwr_mode 01 =
 //   normal (pp.64-65). Configuration written while still in standby
 //   (§4.3.8). ODR_CONFIG read back must show pwr_mode 01: "a read returns
 //   the actual mode the device is in" (p.64).
+//   [Odr code 0x0F = 50Hz and the interrupt registers below were
+//   written from memory, then confirmed on the board 2026-12-13: 49.7Hz
+//   measured, every sample via the data-ready pin, none via the poll
+//   fallback.]
+//   Data-ready interrupt: INT_CONFIG 0x14 bit0 int_mode (1 = latched),
+//   bit1 int_pol (1 = active high), bit2 int_od (0 = push-pull), bit3
+//   int_en, bits 7:4 pad drive (kept); INT_SOURCE 0x15 bit0 drdy_data_reg_en;
+//   INT_STATUS 0x27 bit0 drdy_data_reg, cleared by reading it. The INT pin
+//   goes only to GP25 (no pull-up, push-pull recommended — VarioV1 HW
+//   review). Latched: the pin stays high until INT_STATUS is read, so the
+//   main loop can poll the pin instead of the bus.
 //   Data, 6-byte burst from 0x1D (auto-increment, §5.4): temperature
 //   signed 24-bit /2^16 degC, pressure 24-bit /2^6 Pa (p.56).
 // ====================================================================+
-#define BMP_REG_CHIP_ID   0x01
-#define BMP_REG_TEMP_XLSB 0x1D
-#define BMP_REG_STATUS    0x28
-#define BMP_REG_OSR       0x36
-#define BMP_REG_ODR       0x37
-#define BMP_CHIP_ID       0x50
-#define BMP_ODR_STANDBY   0xDC   // deep_dis | odr 0x17 (10Hz) << 2 | pwr_mode 00 standby
-#define BMP_ODR_NORMAL    0xDD   // same, pwr_mode 01 normal
-#define BMP_OSR           0x60   // press_en | osr_p x16 (4 << 3) | osr_t x1
+#define BMP_REG_CHIP_ID    0x01
+#define BMP_REG_INT_CONFIG 0x14
+#define BMP_REG_INT_SOURCE 0x15
+#define BMP_REG_TEMP_XLSB  0x1D
+#define BMP_REG_INT_STATUS 0x27
+#define BMP_REG_STATUS     0x28
+#define BMP_REG_OSR        0x36
+#define BMP_REG_ODR        0x37
+#define BMP_CHIP_ID        0x50
+#define BMP_ODR_STANDBY    0xBC   // deep_dis | odr 0x0F (50Hz) << 2 | pwr_mode 00 standby
+#define BMP_ODR_NORMAL     0xBD   // same, pwr_mode 01 normal
+#define BMP_OSR            0x60   // press_en | osr_p x16 (4 << 3) | osr_t x1
+#define BMP_INT_LATCHED_HI 0x03   // int_mode latched | int_pol active high | push-pull, int_en 0
+#define BMP_INT_EN         0x08
+#define BMP_INT_DRDY       0x01   // INT_SOURCE enable bit = INT_STATUS flag bit
+// The pin fallback: if the pin hasn't shown a sample for this long, ask
+// INT_STATUS over I2C instead (at most every BMP_POLL_US) — keeps the
+// vario running if the pin doesn't work; the page shows which path is used.
+#define BMP_FALLBACK_US    60000u  // 3 sample periods at 50Hz
+#define BMP_POLL_US        5000u
 
 static sns_state_t baro_state = SNS_ABSENT;
 static uint8_t baro_status = 0;
 static bool baro_valid = false;
 static float baro_pa, baro_temp;
+static uint32_t baro_last_sample_us, baro_last_poll_us;
 
 static void bmp581_init(void) {
     uint8_t id, st;
@@ -201,20 +243,30 @@ static void bmp581_init(void) {
     // Deep standby (or any mode) -> STANDBY first, then configure, then NORMAL
     bool ok = i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_ODR, BMP_ODR_STANDBY);
     sleep_ms(3); // t_standby 2.5ms max
+    // Data-ready interrupt, configured with int_en off first, then on
+    uint8_t icfg = 0, ist;
+    ok = ok && i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_INT_CONFIG, &icfg, 1);
+    icfg = (uint8_t) ((icfg & 0xF0) | BMP_INT_LATCHED_HI);
+    ok = ok && i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_INT_CONFIG, icfg) &&
+               i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_INT_SOURCE, BMP_INT_DRDY) &&
+               i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_INT_CONFIG, (uint8_t) (icfg | BMP_INT_EN)) &&
+               i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_INT_STATUS, &ist, 1); // clears old flags (POR)
     ok = ok && i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_OSR, BMP_OSR) &&
                i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_ODR, BMP_ODR_NORMAL);
     uint8_t odr = 0;
     ok = ok && i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_ODR, &odr, 1) && (odr & 0x03) == 0x01;
     if (!ok) baro_status = odr; // the page shows the read-back mode register then
     baro_state = ok ? SNS_OK : SNS_FAILED;
+    baro_last_sample_us = baro_last_poll_us = time_us_32();
 }
 
-static void bmp581_poll(void) {
-    if (baro_state != SNS_OK) return;
+// Reads the 6 data bytes into baro_temp/baro_pa; returns the raw pressure
+// (1/64 Pa) through *p_raw.
+static bool bmp581_read_data(uint32_t *p_raw) {
     uint8_t d[6];
     if (!i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_TEMP_XLSB, d, sizeof(d))) {
         baro_valid = false;
-        return;
+        return false;
     }
     int32_t t = (int32_t) ((uint32_t) d[0] | ((uint32_t) d[1] << 8) | ((uint32_t) d[2] << 16));
     if (t & 0x800000) t -= 0x1000000; // sign-extend 24 bit
@@ -222,6 +274,31 @@ static void bmp581_poll(void) {
     baro_temp = t / 65536.0f;
     baro_pa = p / 64.0f;
     baro_valid = true;
+    *p_raw = p;
+    return true;
+}
+
+void sensors_baro_task(void) {
+    if (baro_state != SNS_OK) return;
+    uint32_t now = time_us_32();
+    uint32_t p_raw;
+    uint8_t ist = 0;
+    if (gpio_get(PIN_INT_BARO)) {
+        // Data first, then INT_STATUS (clears the latch). A sample that
+        // lands between the two reads is lost, never read twice. Pin high
+        // without drdy in INT_STATUS: nothing new — drop the read.
+        if (!bmp581_read_data(&p_raw)) return;
+        if (!i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_INT_STATUS, &ist, 1) || !(ist & BMP_INT_DRDY)) return;
+        baro_last_sample_us = now;
+        vario_add_baro_sample(now, p_raw, true);
+        return;
+    }
+    if (now - baro_last_sample_us < BMP_FALLBACK_US || now - baro_last_poll_us < BMP_POLL_US) return;
+    baro_last_poll_us = now;
+    if (!i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_INT_STATUS, &ist, 1) || !(ist & BMP_INT_DRDY)) return;
+    if (!bmp581_read_data(&p_raw)) return;
+    baro_last_sample_us = now;
+    vario_add_baro_sample(now, p_raw, false);
 }
 
 // ====================================================================+
@@ -277,9 +354,8 @@ void sensors_retry(void) {
 }
 
 void sensors_poll(void) {
-    bmi270_poll();
-    bmp581_poll();
-    rv3028_poll();
+    bmi270_read_temp(); // the IMU data comes from sensors_imu_task() at 100Hz
+    rv3028_poll();      // the barometer is read by sensors_baro_task(), at its own 50Hz
 }
 
 // "ok,ax,ay,az,gx,gy,gz,temp,acc_code,gyr_code" (g, dps, degC; temp "--"

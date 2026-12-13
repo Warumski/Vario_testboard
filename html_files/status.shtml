@@ -3,9 +3,6 @@
 <!--#peek-->
 <!--#flag-->
 <!--#upload-->
-<!--#uptime-->
-<!--#polls-->
-<!--#clicks-->
 <!--#i2c-->
 <!--#i2cscan-->
 <!--#imu-->
@@ -16,3 +13,6 @@
 <!--#dflash-->
 <!--#pmic-->
 <!--#intpins-->
+<!--#vario-->
+<!--#imuvert-->
+<!--#acccal-->

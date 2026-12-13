@@ -26,14 +26,22 @@
 #define DF_PROG_TIMEOUT_MS  20u     // > tPP max 3ms
 
 typedef enum { T_IDLE, T_ERASING, T_PROGRAMMING } test_state_t;
+// One erase -> program -> verify sequence runs at a time: the self-test
+// (pattern into DF_TEST_ADDR) or a record save (dataflash_write_record).
+typedef enum { JOB_TEST, JOB_RECORD } job_t;
 
 static uint8_t jedec[3];
 static test_state_t tstate = T_IDLE;
+static job_t job = JOB_TEST;
+static uint32_t job_addr;
 static absolute_time_t t_start, t_deadline;
 static uint32_t erase_us, prog_us;
 static uint32_t test_runs = 0;
 static uint8_t pattern_seed = 0;
 static char result[64] = "not run";
+static uint8_t rec_buf[DATAFLASH_RECORD_MAX];
+static size_t rec_len;
+static char rec_result[48] = "none";
 
 static void cs(bool active) {
     gpio_put(PIN_DFLASH_CS, !active);
@@ -90,8 +98,22 @@ void dataflash_init(void) {
 }
 
 static void fail(const char *step) {
-    snprintf(result, sizeof(result), "fail,%s", step);
+    if (job == JOB_TEST) snprintf(result, sizeof(result), "fail,%s", step);
+    else snprintf(rec_result, sizeof(rec_result), "fail,%s", step);
     tstate = T_IDLE;
+}
+
+// Write enable + sector erase at job_addr; the rest runs in dataflash_task()
+static void start_erase(void) {
+    if (read_sr1() & 0x01) { fail("busy before start"); return; }
+    cmd_only(0x06); // write enable
+    if (!(read_sr1() & 0x02)) { fail("WEL not set (write enable ignored)"); return; }
+    cs(true);
+    cmd_addr(0x20, job_addr); // sector erase
+    cs(false);
+    t_start = get_absolute_time();
+    t_deadline = make_timeout_time_ms(DF_ERASE_TIMEOUT_MS);
+    tstate = T_ERASING;
 }
 
 bool dataflash_start_test(void) {
@@ -99,18 +121,31 @@ bool dataflash_start_test(void) {
     test_runs++;
     read_jedec(); // fresh ID with every test
     pattern_seed = (uint8_t) (test_runs * 37u);
-    if (read_sr1() & 0x01) { fail("busy before start"); return true; }
-    cmd_only(0x06); // write enable
-    if (!(read_sr1() & 0x02)) { fail("WEL not set (write enable ignored)"); return true; }
-    cs(true);
-    cmd_addr(0x20, DF_TEST_ADDR); // sector erase
-    cs(false);
-    t_start = get_absolute_time();
-    t_deadline = make_timeout_time_ms(DF_ERASE_TIMEOUT_MS);
-    tstate = T_ERASING;
+    job = JOB_TEST;
+    job_addr = DF_TEST_ADDR;
     snprintf(result, sizeof(result), "running");
+    start_erase();
     return true;
 }
+
+bool dataflash_write_record(uint32_t sector_addr, const void *data, size_t len) {
+    if (tstate != T_IDLE || len > sizeof(rec_buf) || (sector_addr & 0xFFFu) || sector_addr == DF_TEST_ADDR) return false;
+    memcpy(rec_buf, data, len);
+    rec_len = len;
+    job = JOB_RECORD;
+    job_addr = sector_addr;
+    snprintf(rec_result, sizeof(rec_result), "saving");
+    start_erase();
+    return true;
+}
+
+bool dataflash_read(uint32_t addr, void *dst, size_t len) {
+    if (tstate != T_IDLE || (read_sr1() & 0x01)) return false; // no reads during erase/program
+    read_data(addr, (uint8_t *) dst, len);
+    return true;
+}
+
+const char *dataflash_record_result(void) { return rec_result; }
 
 void dataflash_task(void) {
     if (tstate == T_IDLE) return;
@@ -123,16 +158,23 @@ void dataflash_task(void) {
         erase_us = (uint32_t) absolute_time_diff_us(t_start, get_absolute_time());
         // Erased sector must read all FFh (check its first page)
         uint8_t buf[256];
-        read_data(DF_TEST_ADDR, buf, sizeof(buf));
+        read_data(job_addr, buf, sizeof(buf));
         for (int i = 0; i < 256; i++) {
             if (buf[i] != 0xFF) { fail("not blank after erase"); return; }
         }
-        for (int i = 0; i < 256; i++) buf[i] = pattern(i);
+        size_t n = sizeof(buf);
+        if (job == JOB_TEST) {
+            for (int i = 0; i < 256; i++) buf[i] = pattern(i);
+        } else {
+            if (rec_len == 0) { snprintf(rec_result, sizeof(rec_result), "erased"); tstate = T_IDLE; return; }
+            memcpy(buf, rec_buf, rec_len);
+            n = rec_len;
+        }
         cmd_only(0x06);
         if (!(read_sr1() & 0x02)) { fail("WEL not set before program"); return; }
         cs(true);
-        cmd_addr(0x02, DF_TEST_ADDR); // page program
-        spi_write_blocking(DF_SPI, buf, sizeof(buf));
+        cmd_addr(0x02, job_addr); // page program
+        spi_write_blocking(DF_SPI, buf, n);
         cs(false);
         t_start = get_absolute_time();
         t_deadline = make_timeout_time_ms(DF_PROG_TIMEOUT_MS);
@@ -146,7 +188,13 @@ void dataflash_task(void) {
     }
     prog_us = (uint32_t) absolute_time_diff_us(t_start, get_absolute_time());
     uint8_t buf[256];
-    read_data(DF_TEST_ADDR, buf, sizeof(buf));
+    read_data(job_addr, buf, sizeof(buf));
+    if (job == JOB_RECORD) {
+        if (memcmp(buf, rec_buf, rec_len) != 0) { fail("verify"); return; }
+        snprintf(rec_result, sizeof(rec_result), "saved");
+        tstate = T_IDLE;
+        return;
+    }
     for (int i = 0; i < 256; i++) {
         if (buf[i] != pattern(i)) {
             snprintf(result, sizeof(result), "fail,verify byte %d: %02x not %02x", i, buf[i], pattern(i));

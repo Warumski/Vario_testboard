@@ -8,6 +8,9 @@
 #include "dns_server.h"
 #include "i2c_bus.h"
 #include "sensors.h"
+#include "vario.h"
+#include "imu_vert.h"
+#include "acc_cal.h"
 #include "led.h"
 #include "buzzer.h"
 #include "dataflash.h"
@@ -26,11 +29,12 @@
 
 // --------------------------------------------------------------------+
 // X_VARIO firmware for the VarioV1 board (DEV_PCB\VarioV1): USB network
-// (CDC-NCM) + web server + A/B firmware update over the web page. A small
-// test counter shows that the page and the device are talking to each
-// other (see "Communication test" below), and the I2C bus is checked for
-// the board's barometer, IMU and RTC (i2c_bus.c), whose readings the page
-// shows live (sensors.c). Test controls for the rest of the board: RGB
+// (CDC-NCM) + web server + A/B firmware update over the web page. The I2C
+// bus is checked for the board's barometer, IMU and RTC (i2c_bus.c), whose
+// readings the page
+// shows live (sensors.c); the barometer's samples give the climb rate
+// (vario.c, barometer only so far) and the IMU the vertical acceleration
+// (imu_vert.c). Test controls for the rest of the board: RGB
 // LED (led.c), piezo (buzzer.c), SPI data flash (dataflash.c), PMIC
 // monitor and interrupt lines (pmic.c). Pin map in vario_pins.h.
 //
@@ -226,36 +230,6 @@ static void init_lwip_network(void) {
 }
 
 // --------------------------------------------------------------------+
-// Communication test
-//
-// Three numbers that show the page and the device are really talking:
-//   - uptime: milliseconds since boot, read fresh on every status poll —
-//     it keeps climbing on the page only while polls are getting through.
-//   - status polls served: counted here, once per /status.shtml the
-//     device answers. The page counts its own successful polls; the two
-//     climb together (the device's is a little higher after a page
-//     reload, since it doesn't restart with the page).
-//   - click counter: page -> device. "+1" sends /count, "Reset" sends
-//     /countreset; the page only shows the value the device reports back,
-//     so a click that never arrived doesn't show up.
-// All reset to 0 on reboot.
-// --------------------------------------------------------------------+
-static uint32_t status_polls_served = 0;
-static uint32_t click_counter = 0;
-
-const char *count_cgi_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
-    (void) iIndex; (void) iNumParams; (void) pcParam; (void) pcValue;
-    click_counter++;
-    return "/status.shtml"; // the reply carries the new value — the page shows it at once
-}
-
-const char *countreset_cgi_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
-    (void) iIndex; (void) iNumParams; (void) pcParam; (void) pcValue;
-    click_counter = 0;
-    return "/status.shtml";
-}
-
-// --------------------------------------------------------------------+
 // Reboot / slot switch
 //
 // Both are deferred rather than triggered from the handler: rebooting
@@ -330,6 +304,26 @@ const char *imurange_cgi_handler(int iIndex, int iNumParams, char *pcParam[], ch
     return "/status.shtml";
 }
 
+// Accelerometer calibration (acc_cal.h), replies with the status:
+//   /acccal?cap=1                                start a 2 s capture
+//   /acccal?ox=&oy=&oz=&sx=&sy=&sz=               set + save (all six needed)
+//   /acccal?clear=1                              back to identity, record erased
+const char *acccal_cgi_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
+    (void) iIndex;
+    static const char *const names[6] = { "ox", "oy", "oz", "sx", "sy", "sz" };
+    float v[6];
+    int have = 0;
+    for (int i = 0; i < iNumParams; i++) {
+        if (strcmp(pcParam[i], "cap") == 0) acc_cal_capture_start();
+        else if (strcmp(pcParam[i], "clear") == 0) acc_cal_clear();
+        for (int k = 0; k < 6; k++) {
+            if (strcmp(pcParam[i], names[k]) == 0) { v[k] = strtof(pcValue[i], NULL); have |= 1 << k; }
+        }
+    }
+    if (have == 0x3F) acc_cal_set(&v[0], &v[3]); // range-checked there
+    return "/status.shtml";
+}
+
 // --------------------------------------------------------------------+
 // Board test controls. Each replies with the status, so the page shows
 // the new state at once. Unknown/out-of-range values are ignored.
@@ -377,8 +371,7 @@ static const tCGI cgi_handlers[] = {
     {"/dflash", dflash_cgi_handler},
     {"/rtcset", rtcset_cgi_handler},
     {"/imurange", imurange_cgi_handler},
-    {"/count", count_cgi_handler},
-    {"/countreset", countreset_cgi_handler},
+    {"/acccal", acccal_cgi_handler},
     {"/reset", reset_cgi_handler},
     {"/flipslot", flip_slot_cgi_handler},
     {"/generate_204", captive_portal_cgi_handler},       // Android (primary + play.googleapis.com fallback)
@@ -388,17 +381,16 @@ static const tCGI cgi_handlers[] = {
 
 // --------------------------------------------------------------------+
 // SSI status fields. html_files/status.shtml is positional: its line N
-// is ssi_tags[N] here and lines[N] in index.html's updateStatus() — add
+// is ssi_tags[N] here and lines[N] in index.html's handleStatus() — add
 // new tags only at the end, in all three places. Tag names are limited
 // to 8 characters (LWIP_HTTPD_MAX_TAG_NAME_LEN); a longer one silently
 // never matches.
 // --------------------------------------------------------------------+
-static const char *ssi_tags[] = { "fwver", "slot", "peek", "flag", "upload", "uptime", "polls", "clicks", "i2c", "i2cscan", "imu", "baro", "rtc", "led", "buzz", "dflash", "pmic", "intpins" };
+static const char *ssi_tags[] = { "fwver", "slot", "peek", "flag", "upload", "i2c", "i2cscan", "imu", "baro", "rtc", "led", "buzz", "dflash", "pmic", "intpins", "vario", "imuvert", "acccal" };
 
 static u16_t ssi_handler(int iIndex, char *pcInsert, int iInsertLen) {
     switch (iIndex) {
-        case 0: // fwver — counts this poll too: tag 0 is filled exactly once per /status.shtml
-            status_polls_served++;
+        case 0: // fwver
             return (u16_t) snprintf(pcInsert, iInsertLen, "%s", firmware_info.version_str);
         case 1: // slot — compile-time A/B slot this build runs from
             return (u16_t) snprintf(pcInsert, iInsertLen, "%s", BOOT_SLOT_LABEL);
@@ -422,32 +414,32 @@ static u16_t ssi_handler(int iIndex, char *pcInsert, int iInsertLen) {
         }
         case 4: // upload — result of the most recent /upload attempt this boot
             return (u16_t) snprintf(pcInsert, iInsertLen, "%s", flash_upload_last_result());
-        case 5: // uptime — ms since boot (wraps after ~49 days)
-            return (u16_t) snprintf(pcInsert, iInsertLen, "%lu", (unsigned long) to_ms_since_boot(get_absolute_time()));
-        case 6: // polls — status polls served since boot
-            return (u16_t) snprintf(pcInsert, iInsertLen, "%lu", (unsigned long) status_polls_served);
-        case 7: // clicks — the page's click counter
-            return (u16_t) snprintf(pcInsert, iInsertLen, "%lu", (unsigned long) click_counter);
-        case 8: // i2c — known devices: "state,id;..." (barometer, IMU, RTC — see i2c_bus.h)
+        case 5: // i2c — known devices: "state,id;..." (barometer, IMU, RTC — see i2c_bus.h)
             return (u16_t) i2c_bus_format_devices(pcInsert, (size_t) iInsertLen);
-        case 9: // i2cscan — every address that acknowledged in the last scan
+        case 6: // i2cscan — every address that acknowledged in the last scan
             return (u16_t) i2c_bus_format_scan(pcInsert, (size_t) iInsertLen);
-        case 10: // imu — BMI270 acc/gyr/temp (sensors.c)
+        case 7: // imu — BMI270 acc/gyr/temp (sensors.c)
             return (u16_t) sensors_format_imu(pcInsert, (size_t) iInsertLen);
-        case 11: // baro — BMP581 pressure/temp
+        case 8: // baro — BMP581 pressure/temp
             return (u16_t) sensors_format_baro(pcInsert, (size_t) iInsertLen);
-        case 12: // rtc — RV-3028 time + PORF
+        case 9: // rtc — RV-3028 time + PORF
             return (u16_t) sensors_format_rtc(pcInsert, (size_t) iInsertLen);
-        case 13: // led — "mode,brightness,order,RRGGBB" (led.c)
+        case 10: // led — "mode,brightness,order,RRGGBB" (led.c)
             return (u16_t) led_format_status(pcInsert, iInsertLen);
-        case 14: // buzz — "mode,freq,playing" (buzzer.c)
+        case 11: // buzz — "mode,freq,playing" (buzzer.c)
             return (u16_t) buzzer_format_status(pcInsert, iInsertLen);
-        case 15: // dflash — "JEDEC,runs,result" (dataflash.c)
+        case 12: // dflash — "JEDEC,runs,result" (dataflash.c)
             return (u16_t) dataflash_format_status(pcInsert, iInsertLen);
-        case 16: // pmic — nPM1300 monitor (pmic.c)
+        case 13: // pmic — nPM1300 monitor (pmic.c)
             return (u16_t) pmic_format_status(pcInsert, iInsertLen);
-        case 17: // intpins — GP22-25 levels "rtc,imu1,imu2,baro"
+        case 14: // intpins — GP22-25 levels "rtc,imu1,imu2,baro"
             return (u16_t) intpins_format_status(pcInsert, iInsertLen);
+        case 15: // vario — barometric climb rate (vario.c)
+            return (u16_t) vario_format_status(pcInsert, iInsertLen);
+        case 16: // imuvert — orientation-free vertical acceleration (imu_vert.c)
+            return (u16_t) imu_vert_format_status(pcInsert, iInsertLen);
+        case 17: // acccal — accelerometer calibration + capture state (acc_cal.c)
+            return (u16_t) acc_cal_format_status(pcInsert, iInsertLen);
         default:
             return 0;
     }
@@ -464,6 +456,7 @@ int main() {
     // Outputs to a safe state first: data flash /CS high (no pull-up on
     // the board), piezo EN1/EN2 + DIN low, LED off.
     dataflash_init();
+    acc_cal_init();   // stored accelerometer calibration, from the data flash
     buzzer_init();
     led_init();
     intpins_init();
@@ -492,6 +485,8 @@ int main() {
     absolute_time_t next_i2c_scan_at = make_timeout_time_ms(1000);
     // Sensor readings at 10Hz — the page's poll rate.
     absolute_time_t next_sensor_poll_at = make_timeout_time_ms(100);
+    // IMU data at ~100Hz (the accelerometer's data rate; dt is measured per sample)
+    absolute_time_t next_imu_at = make_timeout_time_ms(10);
     // nPM1300 monitor at 4Hz (each poll reads the ADC started by the previous one)
     absolute_time_t next_pmic_poll_at = make_timeout_time_ms(250);
 
@@ -517,6 +512,15 @@ int main() {
             i2c_bus_scan();
             sensors_retry(); // re-inits a sensor that answers now but isn't running
             next_i2c_scan_at = make_timeout_time_ms(1000);
+        }
+        sensors_baro_task(); // new barometer sample (50Hz) -> vario
+        if (time_reached(next_imu_at)) {
+            sensors_imu_task(); // acc + gyro -> vertical acceleration
+            // Fixed 10ms grid (not "10ms after this read", which gave
+            // 84Hz); after a stall (I2C scan, flash write) start a new grid
+            // instead of catching up with a burst of reads.
+            next_imu_at = delayed_by_ms(next_imu_at, 10);
+            if (time_reached(next_imu_at)) next_imu_at = make_timeout_time_ms(10);
         }
         if (time_reached(next_sensor_poll_at)) {
             sensors_poll();

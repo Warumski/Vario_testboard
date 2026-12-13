@@ -57,6 +57,9 @@ function(x_vario_add_slot_target NAME SLOT_ID FLASH_ORIGIN FLASH_LENGTH OTHER_SL
         dns_server.c
         i2c_bus.c
         sensors.c
+        vario.c
+        imu_vert.c
+        acc_cal.c
         led.c
         buzzer.c
         dataflash.c

@@ -16,8 +16,18 @@
 // was already initialized by an earlier run without a power cycle).
 void sensors_init(void);
 
-// Reads all three sensors. Call every 100ms from the main loop.
+// Reads the IMU temperature and the RTC. Call every 100ms from the main loop.
 void sensors_poll(void);
+
+// Reads the BMI270's acceleration + rotation and hands them to the
+// vertical-acceleration filter (imu_vert.c). Call every 10ms (100Hz,
+// the accelerometer's data rate).
+void sensors_imu_task(void);
+
+// Reads a new BMP581 sample (50Hz) when its data-ready pin (GP25) says
+// one is there, and hands it to the vario (vario.c). Call on every
+// main-loop pass; costs a GPIO read when there's nothing new.
+void sensors_baro_task(void);
 
 // Retries the init of any sensor that isn't running (e.g. one that was
 // reworked or answered late). Call once a second.
@@ -28,7 +38,8 @@ void sensors_retry(void);
 bool sensors_rtc_set(int year, int month, int day, int weekday, int hour, int min, int sec);
 
 // BMI270 ranges, register codes: acc 0-3 = +-2/4/8/16 g, gyr 0-4 =
-// +-2000/1000/500/250/125 dps. Kept across a re-init.
+// +-2000/1000/500/250/125 dps. Kept across a re-init; +-8g / +-1000dps
+// at boot.
 bool sensors_imu_set_range(int acc_code, int gyr_code);
 
 // SSI field formatting (see ARCHITECTURE.md for the formats).

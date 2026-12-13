@@ -14,8 +14,11 @@ to the host as a CDC-NCM network device (inbox drivers on Windows 10 1703+,
 macOS, Linux, Android and iOS), paired with a hand-rolled DHCP server and a
 DNS responder, and it serves a small web page with:
 
-- a **communication test** (device uptime, a poll counter, a click
-  counter), showing that page and device really talk to each other;
+- a **barometric vario** (`vario.c`, step 1 of the vario plan): climb
+  rate from 50Hz BMP581 samples, least-squares fits over 0.5/1/2 s, with
+  a live chart and noise figures;
+- **vertical acceleration from the IMU** (`imu_vert.c`, step 2), however
+  the board is mounted: gyro + gravity track "up";
 - an **I2C bus check**: green/red dot per known device (barometer, IMU,
   RTC) plus a scan of every address on the bus;
 - **board test controls** for everything else on VarioV1: RGB LED, piezo,
@@ -38,10 +41,10 @@ is still to be defined.
 | USB (native, CDC-NCM) | internal | Network link to the host; carries the HTTP server. Single USB configuration (`CFG_TUD_NCM=1`, `CFG_TUD_ECM_RNDIS=0` in `tusb_config.h` — TinyUSB's net_device.h `#error`s if both are enabled at once); a BOS + MS OS 2.0 descriptor block in `usb_descriptors.c` (ported from TinyUSB's own `net_lwip_webserver` example) lets Windows 10 auto-load its inbox NCM driver. `tud_network_mac_address[]` (`02:00:00:00:00:01`) is the MAC the *host* adapter takes; lwIP's own is the same with the last bit flipped (`…:00`), so the two ends differ | TinyUSB (`tud_task()`, main loop) |
 | QSPI flash (2MB, memory-mapped) | — | Dual firmware slots + boot-selector flag sector | see Flash layout below |
 | I2C1 | GPIO18 SDA (U7-29), GPIO19 SCL (U7-30) — RP2040 datasheet table 2, F3 | VarioV1 sensor bus, 100kHz, 4k7 pull-ups R10/R9 to 3V3 on the board (internal pulls off). Devices (netlist 2026-11-21): U3 BMP581 barometer at **0x47** (SDO→3V3; CHIP_ID reg 0x01 = 0x50), U4 BMI270 IMU at **0x68** (SDO→GND; CHIP_ID reg 0x00 = 0x24), U1 RV-3028-C7 RTC at **0x52** (ID reg 0x28, factory value — read, not matched), B1 nPM1300 PMIC (address not checked; visible in the bus scan). Both Bosch parts have CSB→3V3 (I2C mode). Interrupt lines, not used yet: BMP581 INT→GPIO25, BMI270 INT1/INT2→GPIO23/24, RV-3028 INT→GPIO22 | main loop: `i2c_bus_scan()` + `sensors_retry()` once a second, `sensors_poll()` every 100ms |
-| SPI0 | GP2 SCK, GP3 MOSI, GP4 MISO, GP5 /CS (GPIO, driven high first thing at boot — no pull-up on the board) | U6 W25Q16JV 2MB data flash, mode 0, 4MHz (`dataflash.c`). /WP, /HOLD tied to 3V3 | main loop (`dataflash_task()`) |
+| SPI0 | GP2 SCK, GP3 MOSI, GP4 MISO, GP5 /CS (GPIO, driven high first thing at boot — no pull-up on the board) | U6 W25Q16JV 2MB data flash, mode 0, 4MHz (`dataflash.c`). /WP, /HOLD tied to 3V3. Sectors: 0x000000 accelerometer calibration record, 0x1FF000 (last) self-test | main loop (`dataflash_task()`: self-test or record save, erase → program → verify, non-blocking) |
 | PWM slice 3 A | GP6 (DIN), GP8 EN1 / GP7 EN2 (GPIO; 100k pull-downs R1/R2) | U5 PAM8904 piezo driver → IC1 piezo: 50% square wave at the tone frequency (integer divider, 16-bit wrap), EN1/EN2 = charge-pump mode (`buzzer.c`) | main loop (`buzzer_task()`) |
 | PIO0, one SM | GP9 | LED1 FZ2812-0807 RGB LED, SDK ws2812 program at 800kHz, GRB (`led.c`, from X_IV11) | main loop (`led_task()`) |
-| GPIO in, pull-ups | GP22 RTC INT, GP23/24 BMI270 INT1/2, GP25 BMP581 INT | Levels shown on the page; no interrupts configured in the sensors yet | SSI handler |
+| GPIO in, pull-ups | GP22 RTC INT, GP23/24 BMI270 INT1/2, GP25 BMP581 INT | Levels shown on the page. GP25: BMP581 data-ready (push-pull, latched, polled as a level by `sensors_baro_task()` — no GPIO interrupt); the others not configured in the sensors yet | main loop, SSI handler |
 | Hardware watchdog | — | Only `watchdog_reboot()` — the reboot after `/reset`, `/flipslot` and a successful upload. No liveness watchdog yet | main loop |
 
 Pin names: `vario_pins.h`. GP10/GP11 (nPM1300 GPIO0/1) are left as
@@ -73,7 +76,8 @@ With the define it just masks core0's interrupts around the write.
    other A/B slot and never return (see Boot/update subsystem below).
 2. `stdio_init_all()` — no-op for output (stdio disabled).
    Then the outputs go to a safe state — `dataflash_init()` (/CS high,
-   SPI0, JEDEC ID read), `buzzer_init()` (EN1/EN2 and DIN low),
+   SPI0, JEDEC ID read), `acc_cal_init()` (accelerometer calibration
+   from the data flash), `buzzer_init()` (EN1/EN2 and DIN low),
    `led_init()` (PIO, LED off — it keeps its colour across an RP2040
    reset), `intpins_init()` — then
    `i2c_bus_init()` — I2C1 on GPIO18/19 — and `sensors_init()`:
@@ -138,9 +142,24 @@ interface-up would otherwise stall the boot for 3s.
   roughly 15-20ms at 100kHz (estimate, not measured). Followed by
   `sensors_retry()`: re-runs the init of a sensor that isn't running
   (BMI270 config upload at most 3 times per boot, each blocking ~0.8s).
-- `sensors_poll()` — every 100ms: BMI270 12 data bytes + temperature,
-  BMP581 6 bytes, RV-3028 7 time registers + status; ~3ms of I2C at
-  100kHz (estimate).
+- `sensors_baro_task()` — every pass: a GPIO read of GP25 (BMP581
+  data-ready, latched). When it's high: 6 data bytes, then INT_STATUS
+  (clears the latch; a sample is used only if its drdy flag was set) →
+  `vario_add_baro_sample()`. 50 samples/s, ~1.3ms of I2C each at 100kHz
+  (estimate) ≈ 7% of the bus. Fallback if the pin shows nothing for 60ms:
+  INT_STATUS read over I2C every 5ms. The 15-20ms scan below can delay a
+  sample or lose one (the latest overwrites it) — the fit uses each
+  sample's read time, so that only thins the data.
+- `sensors_imu_task()` — on a fixed 10ms grid (100Hz; `delayed_by_ms()`
+  from the previous slot — "10ms after the read" gave only 84Hz; after a
+  stall a new grid starts instead of a burst): BMI270 12 data bytes (acc +
+  gyro) → saturation check → `acc_cal_feed()` (raw, for captures) →
+  `acc_cal_apply()` → `imu_vert_add_sample()`. ~1.4ms of I2C at 100kHz (estimate) ≈ 14 %
+  of the bus. No data-ready: the accelerometer runs at 100Hz and the gyro
+  at 200Hz, so a read now and then repeats an accelerometer sample —
+  harmless here; dt comes from `time_us_32()` per read.
+- `sensors_poll()` — every 100ms: BMI270 temperature, RV-3028 7 time
+  registers + status; ~1ms of I2C at 100kHz (estimate).
 - `pmic_poll()` — every 250ms: nPM1300 status reads, reads the ADC
   results started by the previous poll, starts the next VBAT + die
   temperature conversion, counts and clears SW2 (SHPHLD) events.
@@ -152,12 +171,11 @@ interface-up would otherwise stall the boot for 3s.
 **HTTP surface:**
 | CGI endpoint | Effect |
 |---|---|
-| `/count` | Click counter +1; replies with `/status.shtml`, so the new value comes back at once |
-| `/countreset` | Click counter = 0; replies with `/status.shtml` |
 | `/led?rgb=RRGGBB&br=0-255&mode=0\|1&order=0\|1` | RGB LED: colour (switches to static), brightness, mode static/rainbow, order GRB/RGB — any subset; replies with `/status.shtml` |
 | `/buzz?mode=0-3&f=Hz&tone=0\|1&beep=ms&sweep=1` | Piezo: mode off/1x/2x/3x and frequency (100-10000Hz) applied first, then tone on/off, a beep (default 200ms, max 5s) or a 400→2000Hz sweep in 1.5s; replies with `/status.shtml` |
 | `/dflash?test=1` | Starts the data flash test (ignored while one runs): erase the last 4KB sector 0x1FF000, check blank, program one 256-byte page (pattern changes per run), read back; replies with `/status.shtml` |
 | `/rtcset?y=&mo=&d=&wd=&h=&mi=&s=` | Writes the PC's local time into the RV-3028 (24h, weekday 0-6 as JS `getDay()`, year 2000-2099, range-checked) and clears PORF; replies with `/status.shtml`. The page sends it at the PC's next full second |
+| `/acccal?cap=1` · `/acccal?ox=&oy=&oz=&sx=&sy=&sz=` · `/acccal?clear=1` | Accelerometer calibration: start a 2 s capture of the raw vector; set offset (g) + scale per axis (all six needed, range-checked: \|offset\| ≤ 0.25 g, scale 0.85-1.15) and save to the data flash; back to identity + erase the record. Replies with `/status.shtml` |
 | `/imurange?acc=0-3&gyr=0-4` | BMI270 ranges, register codes (acc ±2/4/8/16 g, gyr ±2000/1000/500/250/125 °/s); kept across a re-init, lost on reboot; replies with `/status.shtml` |
 | `/reset` | Deferred plain reboot |
 | `/flipslot` | Deferred A/B slot switch + reboot (manual, no upload) |
@@ -166,24 +184,27 @@ interface-up would otherwise stall the boot for 3s.
 
 | SSI tag (`status.shtml`, line N) | Source |
 |---|---|
-| 0 `fwver` | `firmware_info.version_str` (git-tag-derived, see `GenerateVersion.cmake`). Filling this tag also counts the poll (`status_polls_served`) — tag 0 is filled exactly once per reply |
+| 0 `fwver` | `firmware_info.version_str` (git-tag-derived, see `GenerateVersion.cmake`) |
 | 1 `slot` | `BOOT_SLOT_ID` (compile-time, "A"/"B") |
 | 2 `peek` | Raw boot2/vector-table words read from the *other* slot's flash |
 | 3 `flag` | Live A/B flag state (current slot, boot attempt count) |
 | 4 `upload` | Result of the most recent `/upload` this boot |
-| 5 `uptime` | ms since boot (`to_ms_since_boot()`), shown as h:mm:ss.t |
-| 6 `polls` | `status_polls_served` — status replies sent since boot |
-| 7 `clicks` | `click_counter` — the page's click counter |
-| 8 `i2c` | Known devices, `state,id` per device, `;`-separated, order barometer;IMU;RTC. state `-` (not scanned), `ok`, `nak` (no answer), `badid` (answered, wrong chip ID), `alt` (no answer at the expected address but at the part's other strap address — BMP581 0x46, BMI270 0x69 — id is then `<id>@<addr>`); id = ID register read (hex) or `--` |
-| 10 `imu` | BMI270: `ok,ax,ay,az,gx,gy,gz,temp,acc_code,gyr_code` (g, °/s, °C; temp `--` while invalid; range register codes, see Sensors), `absent`, `failed,<INTERNAL_STATUS hex>`, or `noread` |
-| 11 `baro` | BMP581: `ok,pressure_Pa,temp_C`, `absent`, `failed,<STATUS hex>`, or `noread` |
-| 12 `rtc` | RV-3028: `ok,YYYY-MM-DD HH:MM:SS,weekday,porf` or `absent` |
-| 13 `led` | `mode,brightness,order,RRGGBB` (mode 0 static / 1 rainbow, order 0 GRB / 1 RGB) |
-| 14 `buzz` | `mode,frequency_Hz,playing` (mode 0-3 = off/1x/2x/3x) |
-| 15 `dflash` | `JEDEC(hex6),runs,result` — result `not run`, `running`, `ok,<erase µs>,<program µs>` or `fail,<step>` |
-| 16 `pmic` | `absent` or `ok,vbus_status,ilim,cc_detect,charge_status,charge_error` (hex) `,vbat_mV,die_C,sw2_presses,sw2_down` (ADC fields `--` until the first result) |
-| 17 `intpins` | `rtc,imu1,imu2,baro` levels of GP22-25, 0/1 |
-| 9 `i2cscan` | Every 7-bit address that acknowledged in the last scan (hex, space-separated), `none`, `-` before the first scan, or `bus low (SDA=x SCL=y)` |
+| 5 `i2c` | Known devices, `state,id` per device, `;`-separated, order barometer;IMU;RTC. state `-` (not scanned), `ok`, `nak` (no answer), `badid` (answered, wrong chip ID), `alt` (no answer at the expected address but at the part's other strap address — BMP581 0x46, BMI270 0x69 — id is then `<id>@<addr>`); id = ID register read (hex) or `--` |
+| 6 `i2cscan` | Every 7-bit address that acknowledged in the last scan (hex, space-separated), `none`, `-` before the first scan, or `bus low (SDA=x SCL=y)` |
+| 7 `imu` | BMI270: `ok,ax,ay,az,gx,gy,gz,temp,acc_code,gyr_code` (g, °/s, °C; temp `--` while invalid; range register codes, see Sensors), `absent`, `failed,<INTERNAL_STATUS hex>`, or `noread` |
+| 8 `baro` | BMP581: `ok,pressure_Pa,temp_C`, `absent`, `failed,<STATUS hex>`, or `noread` |
+| 9 `rtc` | RV-3028: `ok,YYYY-MM-DD HH:MM:SS,weekday,porf` or `absent` |
+| 10 `led` | `mode,brightness,order,RRGGBB` (mode 0 static / 1 rainbow, order 0 GRB / 1 RGB) |
+| 11 `buzz` | `mode,frequency_Hz,playing` (mode 0-3 = off/1x/2x/3x) |
+| 12 `dflash` | `JEDEC(hex6),runs,result` — result `not run`, `running`, `ok,<erase µs>,<program µs>` or `fail,<step>` |
+| 13 `pmic` | `absent` or `ok,vbus_status,ilim,cc_detect,charge_status,charge_error` (hex) `,vbat_mV,die_C,sw2_presses,sw2_down` (ADC fields `--` until the first result) |
+| 14 `intpins` | `rtc,imu1,imu2,baro` levels of GP22-25, 0/1 |
+| 15 `vario` | `-` before the first sample, else `ok,rate_Hz,alt_m,age_ms,v0.5,v1,v2,rms0.5,rms1,rms2,via_pin,via_poll` — measured BMP581 sample rate, standard-atmosphere altitude, ms since the newest sample, climb rate (m/s, up +) of the 0.5/1/2 s fits, their residual RMS (Pa), sample counts by path (data-ready pin / register-poll fallback). `--` for a window without enough samples (see Vario) |
+| 16 `imuvert` | `-` before the first sample, else `ok,rate_Hz,a_vert,a_mag,n,g_ref,ux,uy,uz,bx,by,bz,still,sat,count` — IMU sample rate (per second), vertical acceleration along the tracked "up" and the magnitude method \|a\| − g (m/s², up +, mean of the n samples since the previous reply), 1 g as measured at rest (g), "up" unit vector in chip axes, gyro offset (°/s), still 0/1, samples with an axis at its range limit, samples since boot (see Vertical acceleration) |
+| 17 `acccal` | `src,ox,oy,oz,sx,sy,sz,cap_state,cap_count,cx,cy,cz,save` — calibration source `none`/`flash`/`new`, offsets (g) and scales in use, capture state `idle`/`running`/`done`/`moved`, completed captures since boot, the last capture's averaged raw vector (g), data flash save result `none`/`saving`/`saved`/`erased`/`fail,<step>` (may contain a comma — last field) |
+
+(Tags 5-7 were `uptime`, `polls`, `clicks` of the communication test
+until it was removed on 2026-12-13; everything after them moved up by 3.)
 
 `status.shtml` is positional: line N ↔ `ssi_tags[N]` in `X_VARIO.c` ↔
 `lines[N]` in `index.html`'s `handleStatus()`. Add tags only at the end,
@@ -193,14 +214,29 @@ in all three places. Tag names are capped at 8 characters
 **Web page (`html_files/index.html`)** polls `/status.shtml` about 10×/s,
 each poll scheduled only after the previous one finished, with a 2s
 abort — fixed-interval polling piled up overlapping requests on the small
-TCP stack while the device was busy (flash writes, reboots).
-- *Communication Test*: link dot (green = last poll answered, red = it
-  failed or timed out); device uptime; device-side poll count next to
-  the page's own count of answered and failed polls — the two counts
-  climb together (the device's runs ahead after a page reload, since it
-  counts from boot); the click counter with +1/Reset, whose value is only
-  ever the one the device reports back; round-trip time of the last poll
-  and the average of the last 20.
+TCP stack while the device was busy (flash writes, reboots). A failed
+poll leaves the shown values as they were (no link indicator since the
+communication test was removed).
+- *Vario · barometer only* (top of the page): the climb rate of the
+  chosen fit window as a big number; a 60 s canvas chart of all three
+  windows (0.5 / 1 / 2 s, colours = categorical slots 1-3 blue / orange /
+  aqua with separate dark and light steps, symmetric y range ±0.5/1/2/3/5/10
+  m/s picked to fit, line broken at reply gaps > 0.5 s, hover crosshair +
+  tooltip, Pause/Clear); a table per window: climb rate, noise = std of
+  the climb rate over the page's last 10 s, lag ≈ window/2, fit residual
+  in Pa and cm. State line: measured sample rate, samples via pin / via
+  poll fallback, "NO NEW SAMPLE" after 0.5 s without one.
+- *Vertical acceleration · IMU*: big number (m/s² and g), a 60 s chart of
+  both methods (along "up" = slot 1 blue, \|a\| − g = slot 2 orange,
+  y range ±0.1…50 m/s²), a table with each method's value and 10 s noise,
+  "up" in chip axes with its angle from chip +Z, 1 g at rest, gyro offset.
+  State line: sample rate, still/moving, samples at a range limit. Both
+  charts share one `LiveChart` object type in the page's script.
+  Below it the *Accelerometer calibration* card: calibration in use
+  (offsets mg, scale errors %), Capture / Compute & save / Clear captures /
+  Remove stored calibration, a table of the captures (side up recognised
+  from the largest component, raw x/y/z, |raw|, |calibrated| with the
+  calibration now active). The fit runs in the page (see below).
 - *I2C Bus*: one row per known device — dot (green = answered with the
   right chip ID, or for the RTC answered at all; red = no answer or wrong
   ID; grey = not scanned yet), part, address, and the ID read back; under
@@ -243,7 +279,10 @@ from, is in the comment blocks of `sensors.c`. In short:
   GYR_CONF=0xA9 (200Hz), PWR_CONF=0x02. While adv_power_save is on (reset
   state) writes need ≥450µs spacing (p.27) — 1ms is used. Ranges: the
   lowest at boot, ACC_RANGE=0 (±2g, 16384 LSB/g) and GYR_RANGE=4 (±125°/s,
-  262.4 LSB/(°/s)); selectable from the page (`/imurange`), scale =
+  262.4 LSB/(°/s)) until 2026-12-13, since then ±8g (4096 LSB/g) and
+  ±1000°/s (32.8 LSB/(°/s)) at boot — at ±125°/s turning the board by
+  hand clipped the gyro, which corrupts the vario's "up" estimate;
+  selectable from the page (`/imurange`), scale =
   32768/full scale for acc, table p.103 for gyr. Temperature 23°C +
   raw/512 (0x8000 invalid).
 - **BMP581** (0x47): checks CHIP_ID 0x50 and STATUS nvm_err=0. It comes
@@ -252,10 +291,122 @@ from, is in the comment blocks of `sensors.c`. In short:
   (the first version did, and reported `failed,01` on a healthy chip).
   Mode changes go through STANDBY: ODR_CONFIG=0xDC (standby, deep standby
   off), wait 3ms (t_standby 2.5ms max, p.11), OSR_CONFIG=0x60 (pressure
-  on, ×16 / temperature ×1, 0.21 Pa RMS), ODR_CONFIG=0xDD (10Hz, normal),
-  read back pwr_mode = 01. Data: 6 bytes from 0x1D — temperature
-  s24/2^16 °C, pressure u24/2^6 Pa. Verified on the first board
-  2026-12-06: 987.9 hPa, 25.5 °C.
+  on, ×16 / temperature ×1, 0.21 Pa RMS), data-ready interrupt
+  (INT_CONFIG 0x14 low nibble 0x3 then 0xB = latched, active high,
+  push-pull, enabled — pad-drive bits kept; INT_SOURCE 0x15 = 0x01 drdy;
+  INT_STATUS 0x27 read once to clear), ODR_CONFIG=0xBD (50Hz, normal; was
+  0xDD = 10Hz until 2026-12-13), read back pwr_mode = 01. Max ODR at
+  ×16/×1 is 80Hz (table 7). Odr code 0x0F = 50Hz and the three interrupt
+  registers were written from memory and confirmed on the board
+  2026-12-13: 49.7Hz measured, all samples via the pin, 0 via the poll.
+  First noise test the same day, board lying still, fan off: fit residual
+  0.29-0.35 Pa (datasheet 0.21 typ.), but climb-rate noise 0.35-0.42 m/s
+  in all three windows, 12-80× the white-noise figure (0.75-0.82 m/s
+  with a room fan on). A 1 m lift by hand gave spikes of ±38 m/s (12 Pa
+  expected for 1 m). Under an opaque cup with the fan on: noise
+  0.06-0.09 m/s, but a steady −0.6 m/s = +7 Pa/s — the board heating the
+  nearly sealed air (Δp = p·ΔT/T ≈ 335 Pa/K at 987 hPa, so ~0.02 K/s).
+  Lifted 1 m by its cable (uncovered): spikes still ±38 m/s. 1 m lifts
+  inside the opaque cup: plausible, +2..+5 m/s (0.5 s fit), ~+1.5 m/s
+  (2 s fit), ~1-1.5 m per event — sensor and fit are right. **Torch test
+  (confirmed light-sensitive):** a concentrated beam on U3 drove the
+  reading ~+450 Pa over ~8 s (ramp, so likely heating, not only a photo
+  effect — check the baro temperature next time); removing it gave
+  +20 m/s spikes. The uncovered noise and the 38 m/s lift spikes were
+  room light (shadows, lamp angle) plus the fan's air flow. Noise under
+  the cup: 0.07-0.08 m/s — good enough for the target. Next: black
+  open-cell foam over U3 (not airtight) for the real noise floor, then a
+  1 m lift-and-hold (expect −11.7 Pa).
+  **Enclosure rule from this:** opaque, vented but not airtight (a
+  sealed case turns electronics warm-up into fake sink), sensor shielded
+  from direct air flow.
+  Data: 6 bytes from 0x1D — temperature s24/2^16 °C, pressure u24/2^6 Pa.
+  Verified on the first board 2026-12-06: 987.9 hPa, 25.5 °C.
+
+## Vario (`vario.c`) — step 1: barometer only
+
+Plan agreed 2026-12-13: (1) barometric climb rate, (2) vertical
+acceleration from the IMU with an attitude filter (gravity defines "up",
+so the mounting doesn't matter), (3) Kalman fusion of both for a fast
+response, (4) the buzzer later. Target: ≥1 m/s solid, 0-1 m/s as a
+weaker "some lift" indication.
+
+Every BMP581 sample (time = `time_us_32()` when read, raw pressure) goes
+into a 128-entry ring (> 2 s at 50Hz). Per sample, one backward walk
+accumulates least-squares sums relative to the newest sample (time in
+s ≤ 0, pressure difference in Pa — small numbers, so float keeps the
+precision) and closes the 0.5 s, 1 s and 2 s windows by sample age. A
+window counts once its samples span ≥ 80 % of it and n ≥ 5.
+climb = slope(p over t) · dh/dp, dh/dp = −44330.8·0.190263/101325 ·
+(p/101325)^(0.190263−1) = −0.0832 m/Pa at 1013 hPa (standard atmosphere,
+15 °C at sea level; real air at other temperatures differs by ~0.35 %/°C).
+Residual RMS of the fit = the sensor's own noise. Expected with white
+noise σp: σv = |dh/dp|·σp·√(12/n)/T → 0.0085 m/s for 0.21 Pa, 50Hz, 1 s;
+the fit lags a change by about half the window.
+
+## Vertical acceleration (`imu_vert.c`) — step 2
+
+Orientation-free: the accelerometer's specific force f = a − g points
+straight up at rest (|f| = 1 g) however the board is mounted. "Up" is a
+unit vector u in chip axes, per IMU sample (dt measured):
+1. gyro: du/dt = u × ω (ω = gyro − learned offset, rad/s) — a world-fixed
+   direction turns the other way in the chip frame;
+2. gravity pull: u += (f/|f| − u)·dt/5 s, only while ||f| − g_ref| <
+   0.5 g and no axis is at its range limit; renormalize;
+3. a_vert = (f·u − g_ref)·9.80665 m/s², up positive. Also sent for
+   comparison: a_mag = (|f| − g_ref)·9.80665 (no gyro; sideways
+   acceleration adds a_h²/2g, e.g. +0.045 g at 0.3 g sideways).
+A tilt error ε costs only g(1 − cos ε) at rest (1° → 1.5 mm/s²); sideways
+acceleration leaks in as a_h·sin ε. Still = gyro within 3°/s of the
+offset and |f| within 0.05 g of g_ref for 1 s (wider than the per-axis
+offsets, so another side of the board doesn't block re-learning); while still, gyro offset
+(τ 5 s) and g_ref (τ 10 s) are learned. g_ref takes up the accelerometer's
+scale/offset error for the current orientation; on another side the
+per-axis offsets show until it re-learns. Known limit: in a long steady
+turn the gravity pull follows the tilted apparent gravity (≈0.15 g offset
+at 30° bank) — step 3's bias estimate (Kalman with the barometer) is
+meant to take such offsets out over a few seconds.
+
+First board test 2026-12-13: still → noise 0.004 m/s² (std of the 10 Hz
+means), gyro offset x +0.25 / y 0.00 / z +0.20 °/s; "up" found on its
+side (x −0.991) and upside down (z −0.995); up/down by hand ±4 m/s² with
+both methods identical; sliding → "along up" ~0 (std 0.045), |a| − g
+positive up to +0.6 (std 0.061), as predicted. **Accelerometer error:**
+"1 g at rest" = 1.0022 (flat), 0.9826 (upside down), 0.9950 (on x side),
+1.0194 (tilted 12°) → after a turn a_vert starts 0.1-0.24 m/s² off and
+decays with g_ref (τ 10 s, only while still). From flat/upside down: z
+offset ≈ +10 mg, z scale ≈ −0.8 %. → 6-side calibration below. Sample
+rate measured 84 Hz, not 100 (next read scheduled 10 ms after the previous
+one finished) → fixed 10 ms grid since.
+
+## Accelerometer calibration (`acc_cal.c`)
+
+calibrated = (raw − offset) / scale per axis (g, chip axes; cross-axis
+terms ignored), applied to every sample before anything else uses it.
+- Capture (`/acccal?cap=1`): mean of 200 raw samples (2 s); aborted
+  ("moved") if any gyro axis exceeds 5°/s.
+- Fit (page, `calFitEllipsoid()`): the 6+ captures lie on an axis-aligned
+  ellipsoid; linear least squares for A x² + B y² + C z² + D x + E y + F z
+  = 1, then offset_i = −D_i/2A_i, scale_i = √(G/A_i), G = 1 + Σ A_i·offset_i².
+  The sides need not be level. Needs each of ±X, ±Y, ±Z up at least once;
+  with exactly 6 captures the fit is exact (no residual) — a 7th capture
+  in any position gives a check. Checked off-device 2026-12-13 with
+  synthetic captures (offsets 10/−20/15 mg, scales 0.992/1.005/1.010,
+  sides tilted up to ~12°, 0.1 mg noise): recovered to 0.07 mg / 0.00013.
+- Storage: one record at data flash 0x000000 — magic "ACAL", version 1,
+  offset[3], scale[3] (float), FNV-1a hash; loaded at boot by
+  `acc_cal_init()` (after `dataflash_init()`), rejected unless magic,
+  version, hash and the range limits (|offset| ≤ 0.25 g, scale 0.85-1.15)
+  all pass. Save = background erase/program/verify (`dataflash.c`).
+- A new or cleared calibration resets imu_vert's g_ref to 1.000.
+- First board, 2026-12-13: offsets +4.2 / −18.7 / +17.4 mg, scale errors
+  +0.20 / −0.40 / −0.19 %; saved, and loaded from the data flash after a
+  restart. Check captures on all 6 sides (some tilted ~20°): |raw|
+  0.9819-1.0167 g → |calibrated| 0.9988-1.0005 g (worst 1.2 mg, was 18 mg).
+  Turning test: no leftover offset on any side, only the hand-motion
+  spikes while turning. IMU rate 98.3 Hz (the 1 s I2C scan costs 1-2
+  slots).
+- Done at ±8 g; other ranges may differ slightly (not measured).
 - **RV-3028** (0x52): no init. Time registers 00h-06h (BCD, 24h) and
   Status 0Eh PORF (1 = time not set since power-up). VBACKUP comes from
   the main battery through U2, so without a battery the time is lost
@@ -418,13 +569,16 @@ release, check `ncm_device.c` and drop this section.
 
 | File | Role |
 |---|---|
-| `X_VARIO.c` | `main()`, USB↔lwIP glue, network setup, communication-test counters, CGI and SSI handlers |
+| `X_VARIO.c` | `main()`, USB↔lwIP glue, network setup, CGI and SSI handlers |
 | `vario_pins.h` | VarioV1 pin map (netlist) |
 | `led.c/h`, `ws2812.pio` | RGB LED test driver (from X_IV11; PIO program = Raspberry Pi SDK example, BSD-3-Clause) |
 | `buzzer.c/h` | PAM8904 piezo: PWM tone, charge-pump mode, beep, sweep |
 | `dataflash.c/h` | W25Q16JV: JEDEC ID, non-blocking erase/program/verify test |
 | `pmic.c/h` | nPM1300 read-only monitor; interrupt-line levels |
 | `sensors.c/h` | BMI270 / BMP581 / RV-3028 init and readings, SSI formatting, RTC set. The comment blocks there list every register value with its datasheet page |
+| `vario.c/h` | Barometric climb rate: sample ring, least-squares fits over 0.5/1/2 s, "vario" SSI field |
+| `acc_cal.c/h` | Accelerometer calibration: 2 s captures, offset/scale applied per sample, record in the data flash, "acccal" SSI field |
+| `imu_vert.c/h` | Orientation-free vertical acceleration: "up" tracking (gyro + gravity pull), still detection, gyro offset / 1 g learning, "imuvert" SSI field |
 | `bmi270_config.h` | Bosch's 8KB BMI270 config file, extracted unchanged from BMI270_SensorAPI `bmi270.c` v2.86.1 (BSD-3-Clause, notice kept in the file) |
 | `i2c_bus.c/h` | VarioV1 I2C bus: known-device ID checks + full bus scan, formatting for the SSI tags |
 | `boot_redirect.c/h` | A/B slot flag + software jump |

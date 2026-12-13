@@ -7,9 +7,9 @@ X_VARIO is a new RP2040 firmware project. It was started on 2026-11-21 as a
 `Warumski/IN14_8digit_driver_RP2040`): firmware for an 8-digit IN-14 nixie-tube
 clock. On 2026-11-21 it was stripped down, at the user's request, to a base
 for a bare RP2040: USB-NCM network, web page, A/B firmware update over the
-web, plus a communication-test counter. All clock functionality (tubes, HV,
-LEDs, core1, ...) is gone; the I2C bus check for the VarioV1 board was added
-afterwards.
+web, plus a communication-test counter (removed again 2026-12-13). All clock
+functionality (tubes, HV, LEDs, core1, ...) is gone; the I2C bus check for
+the VarioV1 board was added afterwards.
 
 - Everything is renamed to X_VARIO: main source `X_VARIO.c`, CMake project
   `X_VARIO`, targets `X_VARIO_slotA`/`X_VARIO_slotB`, combined output
@@ -22,7 +22,14 @@ afterwards.
 **Hardware: `C:\DEV_PCB\VarioV1`** (RP2040 U7, W25Q64 8MB flash). The firmware
 checks its I2C devices (BMP581 barometer, BMI270 IMU, RV-3028 RTC; nPM1300
 PMIC on the same bus) — see `i2c_bus.c` and the I2C1 row in `ARCHITECTURE.md`.
-The rest of X_VARIO's functionality isn't defined yet — ask before adding it.
+The device's purpose is a vario: vertical speed, later signalled by the piezo.
+The step plan agreed 2026-12-13 is in `ARCHITECTURE.md` ("Vario") — step 1
+(barometer only, `vario.c`) and step 2 (IMU vertical acceleration,
+`imu_vert.c`) are in, plus a 6-side accelerometer calibration (`acc_cal.c`,
+stored in the data flash); next is step 3 (Kalman fusion). Ask before going
+beyond the plan. No case or foam
+for the test board yet: the barometer reacts strongly to light and air
+flow, so cover it (opaque, not airtight) for barometer tests.
 
 **Read `ARCHITECTURE.md` first.** It is the detailed, up-to-date design document
 of the copied firmware (peripherals, cores, boot/update system, web interface,

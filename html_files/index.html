@@ -38,6 +38,12 @@
       --sky: #2f6aa3;      /* attitude display */
       --ground: #7a4f26;
       --att-line: #ffffff;
+      /* vario chart: categorical slots 1-3 (dark steps) + recessive grid */
+      --series-1: #338ced;
+      --series-2: #e76624;
+      --series-3: #00a888;
+      --grid: #303030;
+      --axis: #474747;
     }
 
     :root[data-theme="light"] {
@@ -54,6 +60,11 @@
       --sky: #6fa8dc;
       --ground: #b07a45;
       --att-line: #ffffff;
+      --series-1: #257de0;
+      --series-2: #f47230;
+      --series-3: #00b894;
+      --grid: #e7e7e7;
+      --axis: #c2c2c2;
     }
 
     body {
@@ -133,40 +144,7 @@
       overflow-wrap: anywhere;
     }
 
-    /* Communication test: a row of framed numbers. */
-    .tiles {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-      gap: 10px;
-      margin: 12px 0;
-    }
-    .tile {
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      padding: 8px 12px;
-      background: var(--surface);
-    }
-    .tileLabel {
-      font-size: 12px;
-      color: var(--text-muted);
-    }
-    .tileValue {
-      font-size: 24px;
-      font-variant-numeric: tabular-nums;
-      margin: 2px 0;
-    }
-    .tileSub {
-      font-size: 12px;
-      color: var(--text-muted);
-      font-variant-numeric: tabular-nums;
-    }
-
-    .linkState {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 14px;
-    }
+    /* Status dot (I2C Bus rows): grey, green = ok, red = fault. */
     .dot {
       width: 10px;
       height: 10px;
@@ -300,6 +278,48 @@
     .attPlane { fill: none; stroke: #ffcc00; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
     .attAngles { font-size: 13px; font-variant-numeric: tabular-nums; }
 
+    /* Vario: hero number, live chart, one table row per fit window */
+    .sensCard.varioCard { grid-column: 1 / -1; }
+    .varioTop {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 4px 16px;
+    }
+    .varioHero { font-size: 40px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
+    .varioUnit { font-size: 16px; font-weight: 400; color: var(--text-muted); }
+    .chartWrap { position: relative; margin: 8px 0 4px; }
+    .chartWrap canvas {
+      display: block;
+      width: 100%;
+      height: 180px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      touch-action: pan-y;
+    }
+    .chartTip {
+      display: none;
+      position: absolute;
+      pointer-events: none;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-size: 12px;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--text-muted); }
+    .key { display: inline-flex; align-items: center; gap: 5px; }
+    .swLine { display: inline-block; width: 14px; height: 3px; border-radius: 2px; }
+    .tableScroll { overflow-x: auto; }
+    .varioTable { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; margin-top: 8px; }
+    .varioTable th { font-weight: 400; color: var(--text-muted); text-align: right; padding: 3px 6px; border-bottom: 1px solid var(--border); }
+    .varioTable td { text-align: right; padding: 3px 6px; }
+    .varioTable th:first-child, .varioTable td:first-child { text-align: left; }
+
     /* Board test cards: small control rows */
     .ctlRow {
       display: flex;
@@ -334,29 +354,110 @@
     <button type="button" id="themeToggle" onclick="toggleTheme()" aria-label="Toggle light/dark theme"></button>
   </div>
 
-  <h3>Communication Test</h3>
-  <p class="linkState"><span class="dot" id="linkDot"></span><span id="linkText">connecting...</span></p>
-  <div class="tiles">
-    <div class="tile">
-      <div class="tileLabel">Device uptime</div>
-      <div class="tileValue" id="uptime">--</div>
-      <div class="tileSub">read from the device on every poll</div>
-    </div>
-    <div class="tile">
-      <div class="tileLabel">Status polls</div>
-      <div class="tileValue" id="devPolls">--</div>
-      <div class="tileSub">device served &middot; page got <span id="pagePolls">0</span>, failed <span id="pageFails">0</span></div>
-    </div>
-    <div class="tile">
-      <div class="tileLabel">Click counter (on the device)</div>
-      <div class="tileValue" id="clicks">--</div>
-      <div class="buttonRow">
-        <button type="button" onclick="sendCount('/count')">+1</button>
-        <button type="button" onclick="sendCount('/countreset')">Reset</button>
+  <h3>Vario &middot; barometer only</h3>
+  <!-- Status line 15 (vario.c). Climb rate = slope of a least-squares line
+       through the pressure samples of the last 0.5 / 1 / 2 s. -->
+  <div class="sensCards">
+    <div class="sensCard varioCard">
+      <div class="sensState" id="varioState">--</div>
+      <div class="varioTop">
+        <div class="varioHero"><span id="varioBig">--</span><span class="varioUnit"> m/s</span></div>
+        <div class="ctlRow">
+          <label>Big number<select id="varioWin" onchange="varioChart.draw()" style="margin-left:4px">
+            <option value="0">0.5 s fit</option><option value="1" selected>1 s fit</option><option value="2">2 s fit</option>
+          </select></label>
+          <button type="button" id="varioPauseBtn" onclick="varioChart.togglePause('varioPauseBtn')">Pause chart</button>
+          <button type="button" onclick="varioChart.clear()">Clear</button>
+        </div>
       </div>
+      <div class="chartWrap">
+        <canvas id="varioChart" aria-label="Climb rate over the last 60 seconds, one line per fit window"></canvas>
+        <div class="chartTip" id="varioTip"></div>
+      </div>
+      <div class="legend">
+        <span class="key"><span class="swLine" style="background:var(--series-1)"></span>0.5 s fit</span>
+        <span class="key"><span class="swLine" style="background:var(--series-2)"></span>1 s fit</span>
+        <span class="key"><span class="swLine" style="background:var(--series-3)"></span>2 s fit</span>
+        <span>last 60 s, as the page received it (10/s)</span>
+      </div>
+      <div class="tableScroll">
+        <table class="varioTable">
+          <tr><th>Fit window</th><th>Climb rate</th><th>Noise (std, 10 s)</th><th>Lag &asymp;</th><th>Fit residual</th></tr>
+          <tr><td><span class="key"><span class="swLine" style="background:var(--series-1)"></span>0.5 s</span></td><td id="vv0">--</td><td id="vn0">--</td><td>0.25 s</td><td id="vr0">--</td></tr>
+          <tr><td><span class="key"><span class="swLine" style="background:var(--series-2)"></span>1 s</span></td><td id="vv1">--</td><td id="vn1">--</td><td>0.5 s</td><td id="vr1">--</td></tr>
+          <tr><td><span class="key"><span class="swLine" style="background:var(--series-3)"></span>2 s</span></td><td id="vv2">--</td><td id="vn2">--</td><td>1 s</td><td id="vr2">--</td></tr>
+        </table>
+      </div>
+      <div class="note">Climb rate in m/s, up positive. Noise = standard deviation of the climb rate over the
+        last 10 s: let the board lie still to read the noise floor. Fit residual = the sensor's own pressure
+        noise around the fitted line (datasheet: 0.21 Pa typ. at x16 oversampling), with its height
+        equivalent. Altitude conversion uses the standard atmosphere (15 &deg;C at sea level).</div>
     </div>
   </div>
-  <p class="statusLine">Round trip: <span id="rtt">--</span> ms (last), <span id="rttAvg">--</span> ms (average of the last 20)</p>
+
+  <h3>Vertical acceleration &middot; IMU</h3>
+  <!-- Status line 16 (imu_vert.c). "Up" is tracked in the chip's own axes
+       (gyro + gravity), so the board can be mounted any way round. -->
+  <div class="sensCards">
+    <div class="sensCard varioCard">
+      <div class="sensState" id="avState">--</div>
+      <div class="varioTop">
+        <div class="varioHero"><span id="avBig">--</span><span class="varioUnit"> m/s² <span id="avBigG"></span></span></div>
+        <div class="ctlRow">
+          <button type="button" id="accPauseBtn" onclick="accChart.togglePause('accPauseBtn')">Pause chart</button>
+          <button type="button" onclick="accChart.clear()">Clear</button>
+        </div>
+      </div>
+      <div class="chartWrap">
+        <canvas id="accChart" aria-label="Vertical acceleration over the last 60 seconds, two methods"></canvas>
+        <div class="chartTip" id="accTip"></div>
+      </div>
+      <div class="legend">
+        <span class="key"><span class="swLine" style="background:var(--series-1)"></span>along "up" (gyro + gravity)</span>
+        <span class="key"><span class="swLine" style="background:var(--series-2)"></span>|a| − g (no gyro)</span>
+        <span>last 60 s, mean of ~10 samples per point</span>
+      </div>
+      <div class="tableScroll">
+        <table class="varioTable">
+          <tr><th>Method</th><th>Vertical acceleration</th><th>Noise (std, 10 s)</th></tr>
+          <tr><td><span class="key"><span class="swLine" style="background:var(--series-1)"></span>along "up"</span></td><td id="av0">--</td><td id="an0">--</td></tr>
+          <tr><td><span class="key"><span class="swLine" style="background:var(--series-2)"></span>|a| − g</span></td><td id="av1">--</td><td id="an1">--</td></tr>
+        </table>
+      </div>
+      <div class="sensRow"><span>"Up" in chip axes</span><span id="avUp">--</span></div>
+      <div class="sensRow"><span>1 g as measured at rest</span><span id="avGref">--</span></div>
+      <div class="sensRow"><span>Gyro offset (learned at rest)</span><span id="avBias">--</span></div>
+      <div class="note">Up positive; 0 at rest. Both methods agree for straight up/down motion. Sliding the board
+        sideways shows the difference: "along up" stays near 0, |a| − g goes positive. Turning the board while
+        holding it still in space should leave both near 0; what remains is the accelerometer's per-axis error
+        (the 1 g level re-learns within ~10-20 s of rest).</div>
+    </div>
+    <div class="sensCard varioCard">
+      <!-- Status line 17 (acc_cal.c). The page fits offset + scale per axis
+           from the captures and sends them; the device stores them in the
+           data flash. -->
+      <div class="sensTitle">Accelerometer calibration</div>
+      <div class="sensState" id="calState">--</div>
+      <div class="sensRow"><span>Offset x / y / z</span><span id="calOff">--</span></div>
+      <div class="sensRow"><span>Scale error x / y / z</span><span id="calScale">--</span></div>
+      <div class="ctlRow">
+        <button type="button" id="calCapBtn" onclick="calCapture()">Capture this side (2 s)</button>
+        <button type="button" id="calFitBtn" onclick="calFitSave()" disabled>Compute &amp; save</button>
+        <button type="button" onclick="calResetList()">Clear captures</button>
+        <button type="button" onclick="calClearStored()">Remove stored calibration</button>
+      </div>
+      <div class="note" id="calMsg">Lay the board on each of its 6 sides in turn; each time let it settle, take your hand
+        away and press Capture. The side up is recognised automatically, and the sides need not be exactly level.</div>
+      <div class="tableScroll">
+        <table class="varioTable">
+          <thead><tr><th>Side up</th><th>Raw x</th><th>Raw y</th><th>Raw z</th><th>|raw|</th><th>|calibrated|</th></tr></thead>
+          <tbody id="calRows"></tbody>
+        </table>
+      </div>
+      <div class="note">|calibrated| uses the calibration active on the device now: after a good calibration
+        every side reads 1.0000 &plusmn; ~0.001 g. Calibrated at the &plusmn;8 g range.</div>
+    </div>
+  </div>
 
   <h3>I2C Bus</h3>
   <!-- One row per known device, same order as the "i2c" status field
@@ -370,7 +471,7 @@
   <p class="statusLine">Bus scan (I2C1, GPIO18 SDA / GPIO19 SCL, once a second) — addresses that answered: <span id="i2cScan">--</span></p>
 
   <h3>Sensors</h3>
-  <!-- Live readings, 10x/s (status lines 10-12, sensors.c). -->
+  <!-- Live readings, 10x/s (status lines 7-9, sensors.c). -->
   <div class="sensCards">
     <div class="sensCard imuCard">
       <div class="sensTitle">IMU &middot; BMI270</div>
@@ -440,7 +541,7 @@
   </div>
 
   <h3>Board Test</h3>
-  <!-- Status lines 13-17 (led.c, buzzer.c, dataflash.c, pmic.c). -->
+  <!-- Status lines 10-14 (led.c, buzzer.c, dataflash.c, pmic.c). -->
   <div class="sensCards">
     <div class="sensCard">
       <div class="sensTitle">RGB LED &middot; FZ2812 (GP9)</div>
@@ -815,16 +916,11 @@
       fetch('/flipslot', { cache: 'no-store' });
     }
 
-    // --- Communication test -------------------------------------------
+    // --- Status reply ---------------------------------------------------
 
     // Tracked separately from the DOM text so selectFirmwareFile() can
     // read it without re-parsing the page — set on every status reply.
     var currentSlot = '--';
-
-    var pagePolls = 0;  // status replies this page received and parsed
-    var pageFails = 0;  // polls that failed or timed out
-    var rttHistory = [];
-    var RTT_HISTORY_LEN = 20;
 
     // Overwriting a text node while the user has part of it selected
     // destroys that selection — this runs 10x/second, so only write when
@@ -834,29 +930,12 @@
       if (el.textContent !== text) el.textContent = text;
     }
 
-    function formatUptime(msText) {
-      var ms = parseInt(msText, 10);
-      if (isNaN(ms)) return '--';
-      var totalS = Math.floor(ms / 1000);
-      var h = Math.floor(totalS / 3600);
-      var m = Math.floor((totalS % 3600) / 60);
-      var s = totalS % 60;
-      var tenths = Math.floor((ms % 1000) / 100);
-      return h + ':' + (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s + '.' + tenths;
-    }
-
-    function setLink(ok, text) {
-      document.getElementById('linkDot').className = 'dot ' + (ok ? 'ok' : 'bad');
-      setTextIfChanged('linkText', text);
-    }
-
     // Every reply from status.shtml (the regular poll, and the replies to
-    // /count and /countreset, which serve the same file) goes through
+    // the control routes like /led, which serve the same file) goes through
     // here. Line order must match status.shtml and ssi_tags[] in X_VARIO.c.
-    function handleStatus(t, rttMs) {
+    function handleStatus(t) {
       var lines = t.split(/\r?\n/);
       if (lines.length < 18) throw new Error('short status reply');
-      pagePolls++;
 
       setTextIfChanged('fwver', lines[0]);
       currentSlot = lines[1];
@@ -864,28 +943,19 @@
       setTextIfChanged('peek', lines[2]);
       setTextIfChanged('flag', lines[3]);
       setTextIfChanged('uploadResult', lines[4]);
-      setTextIfChanged('uptime', formatUptime(lines[5]));
-      setTextIfChanged('devPolls', lines[6]);
-      setTextIfChanged('clicks', lines[7]);
-      updateI2cDevices(lines[8]);
-      setTextIfChanged('i2cScan', lines[9]);
-      updateImu(lines[10]);
-      updateBaro(lines[11]);
-      updateRtc(lines[12]);
-      updateLed(lines[13]);
-      updateBuzz(lines[14]);
-      updateDflash(lines[15]);
-      updatePmic(lines[16]);
-      updateIntPins(lines[17]);
-
-      setTextIfChanged('pagePolls', String(pagePolls));
-      rttHistory.push(rttMs);
-      if (rttHistory.length > RTT_HISTORY_LEN) rttHistory.shift();
-      var sum = 0;
-      for (var i = 0; i < rttHistory.length; i++) sum += rttHistory[i];
-      setTextIfChanged('rtt', String(Math.round(rttMs)));
-      setTextIfChanged('rttAvg', String(Math.round(sum / rttHistory.length)));
-      setLink(true, 'connected');
+      updateI2cDevices(lines[5]);
+      setTextIfChanged('i2cScan', lines[6]);
+      updateImu(lines[7]);
+      updateBaro(lines[8]);
+      updateRtc(lines[9]);
+      updateLed(lines[10]);
+      updateBuzz(lines[11]);
+      updateDflash(lines[12]);
+      updatePmic(lines[13]);
+      updateIntPins(lines[14]);
+      updateVario(lines[15]);
+      updateImuVert(lines[16]);
+      updateAccCal(lines[17]);
     }
 
     // "i2c" status field: "state,id;state,id;state,id" in the row order
@@ -932,7 +1002,7 @@
       }
     }
 
-    // --- Sensors (status lines 10-12, formats in sensors.c) ------------
+    // --- Sensors (status lines 7-9, formats in sensors.c) --------------
     // A sensor field is "ok,..." or "absent" (no answer), "failed,<hex>"
     // (init check failed, status register value) or "noread" (running,
     // but the last read failed).
@@ -1063,7 +1133,7 @@
         return;
       }
       document.getElementById('baroZeroBtn').disabled = false;
-      setTextIfChanged('baroState', 'running: 10 Hz, pressure oversampling x16');
+      setTextIfChanged('baroState', 'running: 50 Hz, pressure oversampling x16 (shown 10x/s)');
       var pa = parseFloat(f[1]);
       lastAlt = 44330.8 * (1 - Math.pow(pa / 101325, 0.190263));
       setTextIfChanged('baroP', (pa / 100).toFixed(2) + ' hPa');
@@ -1108,7 +1178,7 @@
       }, 1000 - new Date().getMilliseconds());
     }
 
-    // --- Board test (status lines 13-17) --------------------------------
+    // --- Board test (status lines 10-14) --------------------------------
     function ledSend(q) { fetchStatus('/led?' + q); }
     function buzzSend(q) { fetchStatus('/buzz?' + q); }
 
@@ -1202,26 +1272,430 @@
       for (var i = 0; i < 4; i++) setTextIfChanged('int' + i, f[i] === undefined ? '--' : (f[i] === '1' ? '1 (high)' : '0 (LOW)'));
     }
 
+    // --- Live charts (vario, vertical acceleration) ---------------------
+    // One chart = a canvas with up to 3 series over the last 60 s as the
+    // page received them (10/s), a symmetric y range picked from opts.lims
+    // to fit the data, gaps > 0.5 s break the line, hover crosshair +
+    // tooltip. Colours: categorical slots --series-1..3 (one set per theme).
+    var CHART_HIST_MS = 60000;
+    var CHART_NOISE_MS = 10000;
+    var CHART_GAP_MS = 500;
+
+    function numOrNull(s) { var n = parseFloat(s); return isNaN(n) ? null : n; }
+    // Explicit sign, typographic minus; no sign on values that round to 0
+    function signed(n, d) {
+      var s = Math.abs(n).toFixed(d);
+      if (parseFloat(s) === 0) return s;
+      return (n > 0 ? '+' : '−') + s;
+    }
+    function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+    // opts: canvas, tip (element ids), names[], unit, digits (tooltip),
+    // lims[] (y half-ranges to choose from), top() -> series drawn last
+    function LiveChart(opts) {
+      this.o = opts;
+      this.hist = [];        // { t: performance.now(), v: [number|null, ...] }
+      this.paused = false;
+      this.hoverX = null;
+      var self = this, c = document.getElementById(opts.canvas);
+      c.addEventListener('pointermove', function (e) {
+        self.hoverX = e.clientX - c.getBoundingClientRect().left;
+        self.draw();
+      });
+      c.addEventListener('pointerleave', function () { self.hoverX = null; self.draw(); });
+      window.addEventListener('resize', function () { self.draw(); });
+    }
+
+    LiveChart.prototype.push = function (v) {
+      if (this.paused) return;
+      var now = performance.now();
+      this.hist.push({ t: now, v: v });
+      while (this.hist.length && now - this.hist[0].t > CHART_HIST_MS) this.hist.shift();
+    };
+
+    LiveChart.prototype.clear = function () { this.hist = []; this.draw(); };
+
+    LiveChart.prototype.togglePause = function (btn) {
+      this.paused = !this.paused;
+      document.getElementById(btn).textContent = this.paused ? 'Resume chart' : 'Pause chart';
+    };
+
+    // Standard deviation of series w over the last 10 s of the history
+    LiveChart.prototype.noise = function (w) {
+      var h = this.hist;
+      if (!h.length) return null;
+      var tEnd = h[h.length - 1].t, n = 0, s = 0, ss = 0;
+      for (var i = h.length - 1; i >= 0 && tEnd - h[i].t <= CHART_NOISE_MS; i--) {
+        var v = h[i].v[w];
+        if (v === null) continue;
+        n++; s += v; ss += v * v;
+      }
+      if (n < 20) return null;
+      var mean = s / n;
+      return Math.sqrt(Math.max(0, ss / n - mean * mean));
+    };
+
+    LiveChart.prototype.range = function () {
+      var m = 0, h = this.hist, lims = this.o.lims;
+      for (var i = 0; i < h.length; i++) {
+        for (var w = 0; w < h[i].v.length; w++) {
+          var v = h[i].v[w];
+          if (v !== null && Math.abs(v) > m) m = Math.abs(v);
+        }
+      }
+      for (var k = 0; k < lims.length; k++) if (m <= lims[k]) return lims[k];
+      return Math.ceil(m / 10) * 10;
+    };
+
+    LiveChart.prototype.draw = function () {
+      var o = this.o, hist = this.hist, ns = o.names.length;
+      var c = document.getElementById(o.canvas);
+      var dpr = window.devicePixelRatio || 1;
+      var W = c.clientWidth, H = c.clientHeight;
+      if (!W || !H) return;
+      if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) {
+        c.width = Math.round(W * dpr);
+        c.height = Math.round(H * dpr);
+      }
+      var g = c.getContext('2d');
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.clearRect(0, 0, W, H);
+
+      var padL = 40, padR = 10, padT = 8, padB = 20;
+      var pw = W - padL - padR, ph = H - padT - padB;
+      var tEnd = hist.length ? hist[hist.length - 1].t : 0;
+      var lim = this.range();
+      function px(t) { return padL + pw * (1 - (tEnd - t) / CHART_HIST_MS); }
+      function py(v) { return padT + ph * (1 - (v + lim) / (2 * lim)); }
+
+      // grid: 0, +-lim/2, +-lim; time ticks every 10 s
+      g.font = '11px system-ui, sans-serif';
+      g.lineWidth = 1;
+      g.fillStyle = cssVar('--text-muted');
+      g.textAlign = 'right';
+      g.textBaseline = 'middle';
+      // enough decimals that lim/2 shows exactly (2.5 -> 1, 0.25 -> 2, 0.05 -> 2)
+      var half = lim / 2, dec = 0;
+      while (dec < 3 && Math.abs(Math.round(half * Math.pow(10, dec)) - half * Math.pow(10, dec)) > 1e-9) dec++;
+      [-lim, -half, 0, half, lim].forEach(function (v) {
+        var y = Math.round(py(v)) + 0.5;
+        g.strokeStyle = cssVar(v === 0 ? '--axis' : '--grid');
+        g.beginPath(); g.moveTo(padL, y); g.lineTo(W - padR, y); g.stroke();
+        g.fillText(v === 0 ? '0' : signed(v, dec), padL - 5, y);
+      });
+      g.textAlign = 'center';
+      g.textBaseline = 'top';
+      for (var s = 60; s >= 0; s -= 10) {
+        g.fillText(s === 0 ? 'now' : '−' + s + ' s', padL + pw * (1 - s / 60), H - padB + 5);
+      }
+
+      // series, the emphasized one last so it sits on top
+      var top = o.top ? o.top() : ns - 1;
+      var order = [];
+      for (var k = 0; k < ns; k++) if (k !== top) order.push(k);
+      order.push(top);
+      g.save();
+      g.beginPath(); g.rect(padL, padT, pw, ph); g.clip();
+      g.lineWidth = 2;
+      g.lineJoin = 'round';
+      g.lineCap = 'round';
+      order.forEach(function (w) {
+        g.strokeStyle = cssVar('--series-' + (w + 1));
+        g.beginPath();
+        var pen = false, lastT = null;
+        for (var i = 0; i < hist.length; i++) {
+          var h = hist[i];
+          if (h.v[w] === null || (lastT !== null && h.t - lastT > CHART_GAP_MS)) pen = false;
+          lastT = h.t;
+          if (h.v[w] === null) continue;
+          if (pen) g.lineTo(px(h.t), py(h.v[w])); else g.moveTo(px(h.t), py(h.v[w]));
+          pen = true;
+        }
+        g.stroke();
+      });
+      g.restore();
+
+      // hover: crosshair at the nearest reply + tooltip with every series
+      var tip = document.getElementById(o.tip);
+      if (this.hoverX === null || !hist.length || this.hoverX < padL || this.hoverX > W - padR) {
+        tip.style.display = 'none';
+        return;
+      }
+      var tHover = tEnd - (1 - (this.hoverX - padL) / pw) * CHART_HIST_MS;
+      var best = 0;
+      for (var j = 1; j < hist.length; j++) {
+        if (Math.abs(hist[j].t - tHover) < Math.abs(hist[best].t - tHover)) best = j;
+      }
+      var hb = hist[best], x = Math.round(px(hb.t)) + 0.5;
+      g.strokeStyle = cssVar('--axis');
+      g.lineWidth = 1;
+      g.beginPath(); g.moveTo(x, padT); g.lineTo(x, padT + ph); g.stroke();
+      for (var w2 = 0; w2 < ns; w2++) {
+        if (hb.v[w2] === null) continue;
+        g.fillStyle = cssVar('--series-' + (w2 + 1));
+        g.strokeStyle = cssVar('--bg');
+        g.lineWidth = 2;
+        g.beginPath(); g.arc(x, py(hb.v[w2]), 4, 0, 2 * Math.PI); g.fill(); g.stroke();
+      }
+      var rows = o.names.map(function (name, w) {
+        return '<span class="key"><span class="swLine" style="background:var(--series-' + (w + 1) + ')"></span>' +
+          name + ': ' + (hb.v[w] === null ? '--' : signed(hb.v[w], o.digits)) + ' ' + o.unit + '</span>';
+      });
+      tip.innerHTML = '−' + ((tEnd - hb.t) / 1000).toFixed(1) + ' s<br>' + rows.join('<br>');
+      tip.style.display = 'block';
+      var tw = tip.offsetWidth;
+      tip.style.left = (x + 12 + tw > W ? x - 12 - tw : x + 12) + 'px';
+      tip.style.top = padT + 'px';
+    };
+
+    // --- Vario (status line 15, vario.c) ---------------------------------
+    // "ok,rate_Hz,alt_m,age_ms,v0.5,v1,v2,rms0.5,rms1,rms2,via_pin,via_poll"
+    // or "-" (no sample yet); "--" for a window without enough samples.
+    var varioChart = new LiveChart({
+      canvas: 'varioChart', tip: 'varioTip', names: ['0.5 s', '1 s', '2 s'], unit: 'm/s', digits: 3,
+      lims: [0.5, 1, 2, 3, 5, 10, 20],
+      top: function () { return parseInt(document.getElementById('varioWin').value, 10); }
+    });
+    var varioAlt = null;
+
+    // |dh/dp| in m/Pa at the given standard-atmosphere altitude (as vario.c)
+    function dhdpAt(alt) {
+      var ratio = Math.pow(1 - alt / 44330.8, 1 / 0.190263);
+      return 44330.8 * 0.190263 / 101325 * Math.pow(ratio, 0.190263 - 1);
+    }
+
+    function updateVario(text) {
+      var f = (text || '').split(',');
+      if (f[0] !== 'ok') {
+        setTextIfChanged('varioState', text === '-' ? 'no barometer sample yet' : '--');
+        return;
+      }
+      var age = parseInt(f[3], 10);
+      varioAlt = numOrNull(f[2]);
+      setTextIfChanged('varioState', (age > 500 ? 'NO NEW SAMPLE for ' + (age / 1000).toFixed(1) + ' s' : 'running') +
+        ': ' + f[1] + ' Hz measured · samples via data-ready pin ' + f[10] + ', via register poll ' + f[11]);
+      var v = [numOrNull(f[4]), numOrNull(f[5]), numOrNull(f[6])];
+      var rms = [numOrNull(f[7]), numOrNull(f[8]), numOrNull(f[9])];
+      varioChart.push(v);
+      for (var w = 0; w < 3; w++) {
+        setTextIfChanged('vv' + w, v[w] === null ? '--' : signed(v[w], 3) + ' m/s');
+        var sd = varioChart.noise(w);
+        setTextIfChanged('vn' + w, sd === null ? '--' : sd.toFixed(3) + ' m/s');
+        setTextIfChanged('vr' + w, rms[w] === null ? '--' : rms[w].toFixed(3) + ' Pa' +
+          (varioAlt === null ? '' : ' / ' + (rms[w] * dhdpAt(varioAlt) * 100).toFixed(1) + ' cm'));
+      }
+      var sel = parseInt(document.getElementById('varioWin').value, 10);
+      setTextIfChanged('varioBig', v[sel] === null ? '--' : signed(v[sel], 2));
+      varioChart.draw();
+    }
+
+    // --- Vertical acceleration (status line 16, imu_vert.c) --------------
+    // "ok,rate_Hz,a_vert,a_mag,n,g_ref,ux,uy,uz,bx,by,bz,still,sat,count"
+    // or "-"; accelerations in m/s^2 (mean since the previous reply).
+    var accChart = new LiveChart({
+      canvas: 'accChart', tip: 'accTip', names: ['along "up"', '|a| − g'], unit: 'm/s²', digits: 3,
+      lims: [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50],
+      top: function () { return 0; }
+    });
+
+    function updateImuVert(text) {
+      var f = (text || '').split(',');
+      if (f[0] !== 'ok') {
+        setTextIfChanged('avState', text === '-' ? 'no IMU sample yet' : '--');
+        return;
+      }
+      var av = numOrNull(f[2]), am = numOrNull(f[3]);
+      var u = [numOrNull(f[6]), numOrNull(f[7]), numOrNull(f[8])];
+      setTextIfChanged('avState', 'running: ' + f[1] + ' Hz · ' + (f[12] === '1' ? 'still (learning gyro offset and 1 g)' : 'moving') +
+        ' · samples at a range limit: ' + f[13] + ' of ' + f[14]);
+      accChart.push([av, am]);
+      setTextIfChanged('avBig', av === null ? '--' : signed(av, 2));
+      setTextIfChanged('avBigG', av === null ? '' : '(' + signed(av / 9.80665, 3) + ' g)');
+      [av, am].forEach(function (v, w) {
+        setTextIfChanged('av' + w, v === null ? '--' : signed(v, 3) + ' m/s²');
+        var sd = accChart.noise(w);
+        setTextIfChanged('an' + w, sd === null ? '--' : sd.toFixed(3) + ' m/s²');
+      });
+      if (u[0] !== null) {
+        setTextIfChanged('avUp', 'x ' + signed(u[0], 3) + ', y ' + signed(u[1], 3) + ', z ' + signed(u[2], 3) +
+          ' — ' + (Math.acos(Math.max(-1, Math.min(1, u[2]))) * 180 / Math.PI).toFixed(1) + '° from chip +Z');
+      }
+      setTextIfChanged('avGref', numOrNull(f[5]) === null ? '--' : parseFloat(f[5]).toFixed(4) + ' g');
+      setTextIfChanged('avBias', 'x ' + signed(parseFloat(f[9]), 3) + ', y ' + signed(parseFloat(f[10]), 3) +
+        ', z ' + signed(parseFloat(f[11]), 3) + ' °/s');
+      accChart.draw();
+    }
+
+    // --- Accelerometer calibration (status line 17, acc_cal.c) -----------
+    // "src,ox,oy,oz,sx,sy,sz,cap_state,cap_count,cx,cy,cz,save" — src
+    // none|flash|new, cap_state idle|running|done|moved, c = last capture
+    // (raw, g), save = data flash record result (may itself hold a comma).
+    var calCaps = [];          // { v: [x, y, z] raw g, side: '+X' ... }
+    var calSeenCount = null;   // device capture count already taken in
+    var calWaiting = false;    // a capture this page asked for is running
+    var calCur = null;         // { off: [3], scale: [3] } active on the device
+    var calRowsKey = '';
+    var CAL_SIDES = ['+X', '−X', '+Y', '−Y', '+Z', '−Z'];
+
+    function calSide(v) {
+      var k = 0;
+      for (var i = 1; i < 3; i++) if (Math.abs(v[i]) > Math.abs(v[k])) k = i;
+      return (v[k] >= 0 ? '+' : '−') + 'XYZ'[k];
+    }
+
+    function calNorm(v, cal) {
+      var s = 0;
+      for (var i = 0; i < 3; i++) {
+        var c = cal ? (v[i] - cal.off[i]) / cal.scale[i] : v[i];
+        s += c * c;
+      }
+      return Math.sqrt(s);
+    }
+
+    function calMsg(text) { setTextIfChanged('calMsg', text); }
+
+    function updateAccCal(text) {
+      var f = (text || '').split(',');
+      if (f.length < 13) return;
+      var save = f.slice(12).join(',');
+      calCur = { off: [+f[1], +f[2], +f[3]], scale: [+f[4], +f[5], +f[6]] };
+      var src = f[0] === 'flash' ? 'calibrated (loaded from the data flash at boot)'
+              : f[0] === 'new' ? 'calibrated (new) · save: ' + save
+              : 'not calibrated (raw values)' + (save === 'erased' ? ' · stored calibration removed' : '');
+      setTextIfChanged('calState', src);
+      setTextIfChanged('calOff', calCur.off.map(function (o) { return signed(o * 1000, 1); }).join(' / ') + ' mg');
+      setTextIfChanged('calScale', calCur.scale.map(function (s) { return signed((s - 1) * 100, 2); }).join(' / ') + ' %');
+
+      var count = parseInt(f[8], 10);
+      if (calSeenCount === null) calSeenCount = count; // don't take in a capture from before this page loaded
+      if (count > calSeenCount) {
+        calSeenCount = count;
+        var v = [+f[9], +f[10], +f[11]];
+        calCaps.push({ v: v, side: calSide(v) });
+        calWaiting = false;
+        var have = calHaveSides();
+        calMsg('Captured ' + calSide(v) + ' up (|raw| ' + calNorm(v).toFixed(4) + ' g). ' +
+          (have.length === 6 ? 'All 6 sides done — press "Compute & save".'
+                             : 'Still missing: ' + CAL_SIDES.filter(function (s) { return have.indexOf(s) < 0; }).join(', ') + '.'));
+      } else if (f[7] === 'moved' && calWaiting) {
+        calWaiting = false;
+        calMsg('The board moved during the capture — let it settle, hands off, and capture again.');
+      }
+      document.getElementById('calCapBtn').disabled = f[7] === 'running';
+      document.getElementById('calFitBtn').disabled = calHaveSides().length < 6;
+      calRenderRows();
+    }
+
+    function calHaveSides() {
+      var have = [];
+      calCaps.forEach(function (c) { if (have.indexOf(c.side) < 0) have.push(c.side); });
+      return have;
+    }
+
+    function calRenderRows() {
+      var key = calCaps.length + '|' + (calCur ? calCur.off.join() + calCur.scale.join() : '');
+      if (key === calRowsKey) return;
+      calRowsKey = key;
+      var html = '';
+      calCaps.forEach(function (c) {
+        html += '<tr><td>' + c.side + '</td><td>' + signed(c.v[0], 4) + '</td><td>' + signed(c.v[1], 4) +
+          '</td><td>' + signed(c.v[2], 4) + '</td><td>' + calNorm(c.v).toFixed(4) + '</td><td>' +
+          (calCur ? calNorm(c.v, calCur).toFixed(4) : '--') + '</td></tr>';
+      });
+      document.getElementById('calRows').innerHTML = html;
+    }
+
+    function calCapture() {
+      calWaiting = true;
+      calMsg('Capturing — keep hands off for 2 s...');
+      fetchStatus('/acccal?cap=1');
+    }
+
+    function calResetList() {
+      calCaps = [];
+      calMsg('Captures cleared. Lay the board on each of its 6 sides and capture each.');
+      calRenderRows();
+      document.getElementById('calFitBtn').disabled = true;
+    }
+
+    function calClearStored() {
+      if (!confirm('Remove the stored accelerometer calibration (back to raw values)?')) return;
+      fetchStatus('/acccal?clear=1');
+    }
+
+    // Solves M x = b (n x n) by Gaussian elimination with partial pivoting
+    function solveLinear(M, b) {
+      var n = b.length, a = M.map(function (row, i) { return row.concat([b[i]]); });
+      for (var c = 0; c < n; c++) {
+        var p = c;
+        for (var r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r;
+        if (Math.abs(a[p][c]) < 1e-12) return null;
+        var t = a[c]; a[c] = a[p]; a[p] = t;
+        for (var r2 = c + 1; r2 < n; r2++) {
+          var k = a[r2][c] / a[c][c];
+          for (var j = c; j <= n; j++) a[r2][j] -= k * a[c][j];
+        }
+      }
+      var x = new Array(n);
+      for (var i = n - 1; i >= 0; i--) {
+        var s = a[i][n];
+        for (var j2 = i + 1; j2 < n; j2++) s -= a[i][j2] * x[j2];
+        x[i] = s / a[i][i];
+      }
+      return x;
+    }
+
+    // Axis-aligned ellipsoid through the raw captures, least squares:
+    // A x² + B y² + C z² + D x + E y + F z = 1  ->  offset_i = −D_i / 2A_i,
+    // scale_i = sqrt(G / A_i), G = 1 + Σ A_i offset_i²  (|calibrated| = 1)
+    function calFitEllipsoid(pts) {
+      var N = [], r = [0, 0, 0, 0, 0, 0];
+      for (var i = 0; i < 6; i++) N.push([0, 0, 0, 0, 0, 0]);
+      pts.forEach(function (p) {
+        var row = [p[0] * p[0], p[1] * p[1], p[2] * p[2], p[0], p[1], p[2]];
+        for (var a = 0; a < 6; a++) {
+          r[a] += row[a];
+          for (var b = 0; b < 6; b++) N[a][b] += row[a] * row[b];
+        }
+      });
+      var s = solveLinear(N, r);
+      if (!s || s[0] <= 0 || s[1] <= 0 || s[2] <= 0) return null;
+      var off = [0, 1, 2].map(function (k) { return -s[3 + k] / (2 * s[k]); });
+      var G = 1 + s[0] * off[0] * off[0] + s[1] * off[1] * off[1] + s[2] * off[2] * off[2];
+      if (G <= 0) return null;
+      return { off: off, scale: [0, 1, 2].map(function (k) { return Math.sqrt(G / s[k]); }) };
+    }
+
+    function calFitSave() {
+      var fit = calFitEllipsoid(calCaps.map(function (c) { return c.v; }));
+      var ok = fit && fit.off.every(function (o) { return Math.abs(o) <= 0.25; }) &&
+               fit.scale.every(function (s) { return s >= 0.85 && s <= 1.15; });
+      if (!ok) {
+        calMsg('The fit failed or gave implausible values (offset > 0.25 g or scale off by > 15 %) — clear the captures and redo them.');
+        return;
+      }
+      var worst = 0;
+      calCaps.forEach(function (c) { worst = Math.max(worst, Math.abs(calNorm(c.v, fit) - 1)); });
+      var q = 'ox=' + fit.off[0].toFixed(6) + '&oy=' + fit.off[1].toFixed(6) + '&oz=' + fit.off[2].toFixed(6) +
+              '&sx=' + fit.scale[0].toFixed(6) + '&sy=' + fit.scale[1].toFixed(6) + '&sz=' + fit.scale[2].toFixed(6);
+      calMsg('Fit: offsets ' + fit.off.map(function (o) { return signed(o * 1000, 1); }).join(' / ') + ' mg, scale errors ' +
+        fit.scale.map(function (s) { return signed((s - 1) * 100, 2); }).join(' / ') + ' %' +
+        (calCaps.length > 6 ? ', largest leftover error over ' + calCaps.length + ' captures ' + (worst * 1000).toFixed(1) + ' mg' : '') +
+        '. Sent to the device — it saves to the data flash.');
+      fetchStatus('/acccal?' + q);
+    }
+
     function fetchStatus(url) {
       var ctrl = new AbortController();
       var timeout = setTimeout(function () { ctrl.abort(); }, STATUS_TIMEOUT_MS);
-      var started = performance.now();
       return fetch(url, { cache: 'no-store', signal: ctrl.signal })
         .then(function (r) {
           if (!r.ok) throw new Error('HTTP ' + r.status);
           return r.text();
         })
-        .then(function (t) { handleStatus(t, performance.now() - started); })
-        .catch(function () {
-          pageFails++;
-          setTextIfChanged('pageFails', String(pageFails));
-          setLink(false, 'no reply from the device');
-        })
+        .then(handleStatus)
+        .catch(function () {}) // a lost poll just leaves the old values; the next one retries
         .then(function () { clearTimeout(timeout); });
-    }
-
-    function sendCount(url) {
-      fetchStatus(url);
     }
 
     // Each poll schedules the next one only after it has finished
