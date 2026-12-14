@@ -354,7 +354,143 @@
     <button type="button" id="themeToggle" onclick="toggleTheme()" aria-label="Toggle light/dark theme"></button>
   </div>
 
-  <h3>Vario &middot; barometer only</h3>
+  <h3>Vario &middot; barometer + IMU</h3>
+  <!-- Status line 18 (fusion.c): Kalman filter — the IMU's vertical
+       acceleration carries the fast changes, the barometer the long-term
+       level and the accelerometer's offset. -->
+  <div class="sensCards">
+    <div class="sensCard varioCard">
+      <div class="sensState" id="fuState">--</div>
+      <div class="varioTop">
+        <div class="varioHero"><span id="fuBig">--</span><span class="varioUnit"> m/s</span></div>
+        <div class="ctlRow">
+          <button type="button" id="fuPauseBtn" onclick="fuChart.togglePause('fuPauseBtn')">Pause chart</button>
+          <button type="button" onclick="fuChart.clear()">Clear</button>
+          <button type="button" onclick="fetchStatus('/fusion?reset=1')">Restart filter</button>
+        </div>
+      </div>
+      <div class="chartWrap">
+        <canvas id="fuChart" aria-label="Climb rate over the last 60 seconds: barometer plus IMU, and barometer only"></canvas>
+        <div class="chartTip" id="fuTip"></div>
+      </div>
+      <div class="legend">
+        <span class="key"><span class="swLine" style="background:var(--series-1)"></span>barometer + IMU</span>
+        <span class="key"><span class="swLine" style="background:var(--series-2)"></span>barometer only (1 s fit)</span>
+        <span>last 60 s, as the page received it (10/s)</span>
+      </div>
+      <div class="tableScroll">
+        <table class="varioTable">
+          <tr><th>Source</th><th>Climb rate</th><th>Noise (std, 10 s)</th></tr>
+          <tr><td><span class="key"><span class="swLine" style="background:var(--series-1)"></span>barometer + IMU</span></td><td id="fv0">--</td><td id="fn0">--</td></tr>
+          <tr><td><span class="key"><span class="swLine" style="background:var(--series-2)"></span>barometer only, 1 s fit</span></td><td id="fv1">--</td><td id="fn1">--</td></tr>
+        </table>
+      </div>
+      <div class="varioTop" style="margin-top:12px">
+        <div><div class="sensTitle">Height since Zero</div><div class="sensState" id="htNow">--</div></div>
+        <div class="ctlRow">
+          <button type="button" onclick="htZeroNow()">Zero</button>
+          <button type="button" id="htPauseBtn" onclick="htChart.togglePause('htPauseBtn')">Pause chart</button>
+        </div>
+      </div>
+      <div class="chartWrap">
+        <canvas id="htChart" aria-label="Height change since Zero over the last 60 seconds: barometer plus IMU, and barometer only"></canvas>
+        <div class="chartTip" id="htTip"></div>
+      </div>
+      <div class="legend">
+        <span class="key"><span class="swLine" style="background:var(--series-1)"></span>barometer + IMU</span>
+        <span class="key"><span class="swLine" style="background:var(--series-2)"></span>barometer only (raw altitude)</span>
+        <span>a 1 m lift should be a clean +1.00 m step</span>
+      </div>
+      <div class="sensRow"><span>Altitude (filter, standard atmosphere)</span><span id="fuAlt">--</span></div>
+      <div class="sensRow"><span>Accelerometer offset (estimate)</span><span id="fuBias">--</span></div>
+      <div class="sensRow"><span>Climb-rate uncertainty (filter's own)</span><span id="fuSdv">--</span></div>
+      <div class="sensRow"><span>Barometer vs. prediction (RMS, ~1 s)</span><span id="fuInnov">--</span></div>
+      <div class="ctlRow">
+        <!-- min="0": the arrows step from min, so 0.2 -> 0.25 (min 0.005 gave
+             0.205). The device range-checks (sigma_h, sigma_a >= 0.005). -->
+        <label>Baro noise &sigma;h <input type="number" id="fuSh" step="0.05" min="0" max="5" oninput="fuEdited()"> m</label>
+        <label>Accel error &sigma;a <input type="number" id="fuSa" step="0.05" min="0" max="10" oninput="fuEdited()"> m/s²</label>
+        <label>Offset drift &sigma;b <input type="number" id="fuSb" step="0.05" min="0" max="5" oninput="fuEdited()"> m/s²/&radic;s</label>
+        <button type="button" onclick="fuApply()">Apply</button>
+        <button type="button" onclick="fuDefaults()">Defaults</button>
+        <span id="fuEditMsg"></span>
+      </div>
+      <div class="note">Tuning (applied at once, not saved — defaults after a reboot): larger &sigma;h trusts the
+        IMU for longer (smoother, but accelerometer errors show more); larger &sigma;b lets the offset estimate
+        follow faster (better in turns, but slow pressure wobble gets through more). The barometer still needs
+        shade (cup with one edge raised) — light and air flow move its reading.</div>
+    </div>
+  </div>
+
+  <h3>Barometer &middot; raw samples</h3>
+  <!-- Status lines 19-20 (sensors.c): every BMP581 sample (50 Hz) as read,
+       and the chip's own filtering settings. -->
+  <div class="sensCards">
+    <div class="sensCard varioCard">
+      <div class="sensState" id="brState">--</div>
+      <div class="ctlRow">
+        <label>Pressure oversampling <select id="brOsrP" onchange="brEdited()">
+          <option value="0">x1</option><option value="1">x2</option><option value="2">x4</option><option value="3">x8</option>
+          <option value="4">x16</option><option value="5">x32</option><option value="6">x64</option><option value="7">x128</option>
+        </select></label>
+        <label>Temperature oversampling <select id="brOsrT" onchange="brEdited()">
+          <option value="0">x1</option><option value="1">x2</option><option value="2">x4</option><option value="3">x8</option>
+          <option value="4">x16</option><option value="5">x32</option><option value="6">x64</option><option value="7">x128</option>
+        </select></label>
+      </div>
+      <div class="ctlRow">
+        <label>IIR filter pressure <select id="brIirP" onchange="brEdited()">
+          <option value="0">off</option><option value="1">1</option><option value="2">3</option><option value="3">7</option>
+          <option value="4">15</option><option value="5">31</option><option value="6">63</option><option value="7">127</option>
+        </select></label>
+        <label>IIR filter temperature <select id="brIirT" onchange="brEdited()">
+          <option value="0">off</option><option value="1">1</option><option value="2">3</option><option value="3">7</option>
+          <option value="4">15</option><option value="5">31</option><option value="6">63</option><option value="7">127</option>
+        </select></label>
+        <button type="button" onclick="brApply()">Apply</button>
+        <span id="brEditMsg"></span>
+      </div>
+      <div class="sensState" id="brEff">--</div>
+
+      <div class="varioTop" style="margin-top:8px">
+        <div><div class="sensTitle">Pressure since Zero</div><div class="sensState" id="brPNow">--</div></div>
+        <div class="ctlRow">
+          <button type="button" onclick="brZeroNow()">Zero</button>
+          <button type="button" id="brPauseBtn" onclick="brTogglePause()">Pause charts</button>
+        </div>
+      </div>
+      <div class="chartWrap">
+        <canvas id="brPChart" aria-label="Pressure change since Zero, every barometer sample, last 60 seconds"></canvas>
+        <div class="chartTip" id="brPTip"></div>
+      </div>
+      <div class="sensTitle" style="margin-top:8px">Temperature since Zero</div>
+      <div class="sensState" id="brTNow">--</div>
+      <div class="chartWrap">
+        <canvas id="brTChart" aria-label="Barometer temperature change since Zero, every sample, last 60 seconds"></canvas>
+        <div class="chartTip" id="brTTip"></div>
+      </div>
+      <div class="tableScroll">
+        <table class="varioTable">
+          <tr><th>Pressure noise</th><th>last 1 s</th><th>last 10 s</th></tr>
+          <tr><td>std of the samples</td><td id="brSd1">--</td><td id="brSd10">--</td></tr>
+          <tr><td>sample-to-sample (white noise part)</td><td id="brDd1">--</td><td id="brDd10">--</td></tr>
+          <tr><td>temperature change</td><td id="brTd1">--</td><td id="brTd10">--</td></tr>
+        </table>
+      </div>
+      <div class="ctlRow">
+        <button type="button" id="brRecBtn" onclick="brToggleRec()">Start recording</button>
+        <button type="button" id="brDlBtn" onclick="brDownload()" disabled>Download CSV</button>
+        <span id="brRecInfo"></span>
+      </div>
+      <div class="note">Every sample the sensor delivers (50 Hz), no processing on the board. 1 Pa &asymp; 8.3 cm.
+        "Sample-to-sample" = std of the differences between neighbouring samples / &radic;2 — the fast, random part
+        (datasheet 0.21 Pa at x16); "std of the samples" also contains slow drift. The IIR filter smooths inside the
+        chip and adds delay (coefficient 31 at 50 Hz: roughly 0.6 s); the vario then works on the filtered values.
+        Settings are not saved (boot: x16, x1, IIR off). The CSV has every received sample.</div>
+    </div>
+  </div>
+
+  <h3>Barometer climb rate &middot; diagnostics</h3>
   <!-- Status line 15 (vario.c). Climb rate = slope of a least-squares line
        through the pressure samples of the last 0.5 / 1 / 2 s. -->
   <div class="sensCards">
@@ -935,7 +1071,7 @@
     // here. Line order must match status.shtml and ssi_tags[] in X_VARIO.c.
     function handleStatus(t) {
       var lines = t.split(/\r?\n/);
-      if (lines.length < 18) throw new Error('short status reply');
+      if (lines.length < 21) throw new Error('short status reply');
 
       setTextIfChanged('fwver', lines[0]);
       currentSlot = lines[1];
@@ -956,6 +1092,9 @@
       updateVario(lines[15]);
       updateImuVert(lines[16]);
       updateAccCal(lines[17]);
+      updateFusion(lines[18]);
+      updateBaroRaw(lines[19]);
+      updateBaroSet(lines[20]);
     }
 
     // "i2c" status field: "state,id;state,id;state,id" in the row order
@@ -1306,9 +1445,10 @@
       window.addEventListener('resize', function () { self.draw(); });
     }
 
-    LiveChart.prototype.push = function (v) {
+    // t: the point's time (performance.now() scale); default = now
+    LiveChart.prototype.push = function (v, t) {
       if (this.paused) return;
-      var now = performance.now();
+      var now = t === undefined ? performance.now() : t;
       this.hist.push({ t: now, v: v });
       while (this.hist.length && now - this.hist[0].t > CHART_HIST_MS) this.hist.shift();
     };
@@ -1457,6 +1597,7 @@
       top: function () { return parseInt(document.getElementById('varioWin').value, 10); }
     });
     var varioAlt = null;
+    var lastBaroFit1 = null;   // 1 s barometer fit of this reply, for the fusion chart
 
     // |dh/dp| in m/Pa at the given standard-atmosphere altitude (as vario.c)
     function dhdpAt(alt) {
@@ -1476,6 +1617,7 @@
         ': ' + f[1] + ' Hz measured · samples via data-ready pin ' + f[10] + ', via register poll ' + f[11]);
       var v = [numOrNull(f[4]), numOrNull(f[5]), numOrNull(f[6])];
       var rms = [numOrNull(f[7]), numOrNull(f[8]), numOrNull(f[9])];
+      lastBaroFit1 = v[1];
       varioChart.push(v);
       for (var w = 0; w < 3; w++) {
         setTextIfChanged('vv' + w, v[w] === null ? '--' : signed(v[w], 3) + ' m/s');
@@ -1524,6 +1666,236 @@
       setTextIfChanged('avBias', 'x ' + signed(parseFloat(f[9]), 3) + ', y ' + signed(parseFloat(f[10]), 3) +
         ', z ' + signed(parseFloat(f[11]), 3) + ' °/s');
       accChart.draw();
+    }
+
+    // --- Vario: barometer + IMU (status line 18, fusion.c) --------------
+    // "ok,h,v,b,sd_v,sd_b,innov_rms,sigma_h,sigma_a,sigma_b,imu_steps,
+    // baro_updates,imu" or "-" (before the first barometer sample).
+    var fuChart = new LiveChart({
+      canvas: 'fuChart', tip: 'fuTip', names: ['baro + IMU', 'baro 1 s fit'], unit: 'm/s', digits: 3,
+      lims: [0.5, 1, 2, 3, 5, 10, 20],
+      top: function () { return 0; }
+    });
+    var FU_DEFAULTS = [1.0, 0.1, 0.2];   // as fusion.c
+
+    // Height since Zero: filter height vs. barometer altitude (line 15),
+    // both relative to the moment Zero was pressed (or the first reply).
+    var htChart = new LiveChart({
+      canvas: 'htChart', tip: 'htTip', names: ['baro + IMU', 'barometer'], unit: 'm', digits: 2,
+      lims: [0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500],
+      top: function () { return 0; }
+    });
+    var htZero = null;   // [filter h, barometer altitude] at Zero
+
+    function htZeroNow() { htZero = null; htChart.clear(); }
+
+    // An input follows the device's value unless the user is editing it
+    function setInputIfIdle(id, text) {
+      var el = document.getElementById(id);
+      if (document.activeElement !== el && el.value !== text) el.value = text;
+    }
+
+    function updateFusion(text) {
+      var f = (text || '').split(',');
+      if (f[0] !== 'ok' || f.length < 13) {
+        setTextIfChanged('fuState', text === '-' ? 'waiting for the first barometer sample' : '--');
+        fuChart.push([null, lastBaroFit1]);
+        fuChart.draw();
+        return;
+      }
+      var v = numOrNull(f[2]), b = numOrNull(f[3]), hf = numOrNull(f[1]);
+      if (htZero === null && hf !== null && varioAlt !== null) htZero = [hf, varioAlt];
+      if (htZero !== null) {
+        var dh = [hf === null ? null : hf - htZero[0], varioAlt === null ? null : varioAlt - htZero[1]];
+        htChart.push(dh);
+        setTextIfChanged('htNow', (dh[0] === null ? '--' : signed(dh[0], 2)) + ' m (baro + IMU) · ' +
+          (dh[1] === null ? '--' : signed(dh[1], 2)) + ' m (barometer)');
+        htChart.draw();
+      }
+      setTextIfChanged('fuState', (f[12] === '1' ? 'running: barometer 50 Hz + IMU 100 Hz'
+                                                 : 'running on the barometer only (no IMU samples)') +
+        ' · ' + f[10] + ' IMU steps, ' + f[11] + ' barometer updates');
+      fuChart.push([v, lastBaroFit1]);
+      setTextIfChanged('fuBig', v === null ? '--' : signed(v, 2));
+      [v, lastBaroFit1].forEach(function (val, w) {
+        setTextIfChanged('fv' + w, val === null ? '--' : signed(val, 3) + ' m/s');
+        var sd = fuChart.noise(w);
+        setTextIfChanged('fn' + w, sd === null ? '--' : sd.toFixed(3) + ' m/s');
+      });
+      setTextIfChanged('fuAlt', parseFloat(f[1]).toFixed(2) + ' m');
+      setTextIfChanged('fuBias', (b === null ? '--' : signed(b, 3)) + ' m/s² (±' + parseFloat(f[5]).toFixed(3) + ')');
+      setTextIfChanged('fuSdv', '±' + parseFloat(f[4]).toFixed(3) + ' m/s');
+      setTextIfChanged('fuInnov', (parseFloat(f[6]) * 100).toFixed(1) + ' cm');
+      // Not while the user has changed one and not applied yet: pressing
+      // Apply takes the focus off the field ~0.1 s before the click fires,
+      // and a status reply in between would put the device's value back.
+      if (!fuEditing) {
+        setInputIfIdle('fuSh', String(parseFloat(f[7])));
+        setInputIfIdle('fuSa', String(parseFloat(f[8])));
+        setInputIfIdle('fuSb', String(parseFloat(f[9])));
+      }
+      fuChart.draw();
+    }
+
+    var fuEditing = false;   // a setting was changed on the page and not sent yet
+
+    function fuEdited() {
+      fuEditing = true;
+      setTextIfChanged('fuEditMsg', 'edited — press Apply');
+    }
+
+    function fuSend(sh, sa, sb) {
+      fuEditing = false;
+      setTextIfChanged('fuEditMsg', '');
+      fetchStatus('/fusion?sh=' + sh + '&sa=' + sa + '&sb=' + sb);
+    }
+
+    // Values the device rejects (sigma_h or sigma_a < 0.005, out of range)
+    // leave its settings unchanged; the fields then show those again.
+    function fuApply() {
+      var vals = ['fuSh', 'fuSa', 'fuSb'].map(function (id) { return parseFloat(document.getElementById(id).value); });
+      if (vals.some(isNaN)) { setTextIfChanged('fuEditMsg', 'enter a number in all three fields'); return; }
+      fuSend(vals[0], vals[1], vals[2]);
+    }
+
+    function fuDefaults() {
+      fuSend(FU_DEFAULTS[0], FU_DEFAULTS[1], FU_DEFAULTS[2]);
+    }
+
+    // --- Barometer raw samples (status lines 19-20, sensors.c) ----------
+    // 19: "seq,p1..p8,t1..t8" — the last 8 samples, oldest first, raw
+    //     (pressure 1/64 Pa, temperature 1/65536 degC), seq = newest's number.
+    // 20: "osr_p,osr_t,iir_p,iir_t,osr_eff(hex)".
+    var BR_PERIOD_MS = 20;               // 50 Hz
+    var brCharts = [
+      new LiveChart({ canvas: 'brPChart', tip: 'brPTip', names: ['pressure'], unit: 'Pa', digits: 2,
+                      lims: [0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000] }),
+      new LiveChart({ canvas: 'brTChart', tip: 'brTTip', names: ['temperature'], unit: 'm°C', digits: 1,
+                      lims: [5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000] })
+    ];
+    var brLastSeq = null, brGot = 0, brLost = 0;
+    var brZero = null;                   // [Pa, degC] at Zero
+    var brRecent = [];                   // { t, p, T } of the last 10 s, for the stats
+    var brRec = null;                    // recording: { t0, rows: [] } or null
+    var brRecRows = null;                // last finished recording
+    var brEditing = false;
+    var OSR_NAMES = ['x1', 'x2', 'x4', 'x8', 'x16', 'x32', 'x64', 'x128'];
+
+    function brStats(ms, key) {
+      if (!brRecent.length) return null;
+      var tEnd = brRecent[brRecent.length - 1].t, xs = [];
+      for (var i = brRecent.length - 1; i >= 0 && tEnd - brRecent[i].t <= ms; i--) xs.push(brRecent[i]);
+      if (xs.length < 10) return null;
+      xs.reverse();
+      var n = xs.length, s = 0, ss = 0, d = 0, dd = 0;
+      xs.forEach(function (x) { s += x[key]; ss += x[key] * x[key]; });
+      for (var k = 1; k < n; k++) { var df = xs[k][key] - xs[k - 1][key]; d += df; dd += df * df; }
+      var mean = s / n, dm = d / (n - 1);
+      return {
+        sd: Math.sqrt(Math.max(0, ss / n - mean * mean)),
+        white: Math.sqrt(Math.max(0, dd / (n - 1) - dm * dm)) / Math.SQRT2,
+        change: xs[n - 1][key] - xs[0][key]
+      };
+    }
+
+    function updateBaroRaw(text) {
+      var f = (text || '').split(',');
+      if (f.length < 17) { setTextIfChanged('brState', text === '-' ? 'no barometer sample yet' : '--'); return; }
+      var seq = parseInt(f[0], 10), now = performance.now();
+      if (brLastSeq !== null && seq < brLastSeq) brLastSeq = null;   // the device restarted
+      var first = brLastSeq === null ? seq - 7 : brLastSeq + 1;
+      if (seq - first > 7) { brLost += seq - first - 7; first = seq - 7; } // missed more than 8 between replies
+      if (first < 1) first = 1;                                        // fewer than 8 samples since boot
+      for (var s = first; s <= seq; s++) {
+        var k = 8 - (seq - s);           // index 1..8 of this sample in the reply
+        var p = parseInt(f[k], 10) / 64, T = parseInt(f[8 + k], 10) / 65536;
+        var t = now - (seq - s) * BR_PERIOD_MS;
+        brGot++;
+        if (brZero === null) brZero = [p, T];
+        brCharts[0].push([p - brZero[0]], t);
+        brCharts[1].push([(T - brZero[1]) * 1000], t);
+        brRecent.push({ t: t, p: p, T: T });
+        if (brRec) brRec.rows.push([s, ((t - brRec.t0) / 1000).toFixed(3), p.toFixed(4), T.toFixed(5)]);
+      }
+      brLastSeq = seq;
+      while (brRecent.length && now - brRecent[0].t > 10000) brRecent.shift();
+      var last = brRecent[brRecent.length - 1];
+      setTextIfChanged('brState', 'samples received ' + brGot + ', missed (gaps between page replies) ' + brLost);
+      if (last && brZero) {
+        setTextIfChanged('brPNow', last.p.toFixed(2) + ' Pa now · ' + signed(last.p - brZero[0], 2) + ' Pa since Zero (' +
+          signed((last.p - brZero[0]) * -8.3, 0) + ' cm)');
+        setTextIfChanged('brTNow', last.T.toFixed(3) + ' °C now · ' + signed((last.T - brZero[1]) * 1000, 1) + ' m°C since Zero');
+      }
+      [[1000, '1'], [10000, '10']].forEach(function (w) {
+        var sp = brStats(w[0], 'p'), st = brStats(w[0], 'T');
+        setTextIfChanged('brSd' + w[1], sp ? sp.sd.toFixed(3) + ' Pa' : '--');
+        setTextIfChanged('brDd' + w[1], sp ? sp.white.toFixed(3) + ' Pa' : '--');
+        setTextIfChanged('brTd' + w[1], st ? signed(st.change * 1000, 1) + ' m°C' : '--');
+      });
+      if (brRec) setTextIfChanged('brRecInfo', 'recording: ' + brRec.rows.length + ' samples');
+      brCharts.forEach(function (c) { c.draw(); });
+    }
+
+    function updateBaroSet(text) {
+      var f = (text || '').split(',');
+      if (f.length < 5) return;
+      if (!brEditing) {
+        [['brOsrP', 0], ['brOsrT', 1], ['brIirP', 2], ['brIirT', 3]].forEach(function (x) {
+          var el = document.getElementById(x[0]);
+          if (document.activeElement !== el && el.value !== f[x[1]]) el.value = f[x[1]];
+        });
+      }
+      var eff = parseInt(f[4], 16);
+      setTextIfChanged('brEff', isNaN(eff) ? '--' : 'effective in the chip: pressure ' + OSR_NAMES[(eff >> 3) & 7] +
+        ', temperature ' + OSR_NAMES[eff & 7] + ' · 50 Hz output rate ' +
+        ((eff & 0x80) ? 'valid' : 'NOT valid for this oversampling (the chip lowers it)'));
+    }
+
+    function brEdited() {
+      brEditing = true;
+      setTextIfChanged('brEditMsg', 'edited — press Apply');
+    }
+
+    function brApply() {
+      brEditing = false;
+      setTextIfChanged('brEditMsg', '');
+      var v = ['brOsrP', 'brOsrT', 'brIirP', 'brIirT'].map(function (id) { return document.getElementById(id).value; });
+      fetchStatus('/baroset?osrp=' + v[0] + '&osrt=' + v[1] + '&iirp=' + v[2] + '&iirt=' + v[3]);
+    }
+
+    function brZeroNow() {
+      brZero = null;
+      brCharts.forEach(function (c) { c.clear(); });
+    }
+
+    function brTogglePause() {
+      brCharts[0].togglePause('brPauseBtn');
+      brCharts[1].paused = brCharts[0].paused;
+    }
+
+    function brToggleRec() {
+      if (!brRec) {
+        brRec = { t0: performance.now(), rows: [] };
+        document.getElementById('brRecBtn').textContent = 'Stop recording';
+        document.getElementById('brDlBtn').disabled = true;
+      } else {
+        brRecRows = brRec.rows;
+        brRec = null;
+        document.getElementById('brRecBtn').textContent = 'Start recording';
+        document.getElementById('brDlBtn').disabled = brRecRows.length === 0;
+        setTextIfChanged('brRecInfo', 'recorded ' + brRecRows.length + ' samples');
+      }
+    }
+
+    function brDownload() {
+      if (!brRecRows) return;
+      var csv = 'seq,time_s,pressure_Pa,temperature_C\n' + brRecRows.map(function (r) { return r.join(','); }).join('\n') + '\n';
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+      a.download = 'baro_' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.csv';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
     }
 
     // --- Accelerometer calibration (status line 17, acc_cal.c) -----------

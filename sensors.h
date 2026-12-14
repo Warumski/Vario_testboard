@@ -42,7 +42,15 @@ bool sensors_rtc_set(int year, int month, int day, int weekday, int hour, int mi
 // at boot.
 bool sensors_imu_set_range(int acc_code, int gyr_code);
 
+// BMP581 filtering, register codes 0-7: osr_p / osr_t oversampling x1..x128,
+// iir_p / iir_t IIR coefficient bypass, 1, 3, 7, 15, 31, 63, 127. Applied
+// at once (standby -> write -> normal); kept across a re-init, boot values
+// after a reboot (osr_p x16, osr_t x1, IIR off).
+bool sensors_baro_set(int osr_p, int osr_t, int iir_p, int iir_t);
+
 // SSI field formatting (see ARCHITECTURE.md for the formats).
+int sensors_format_baroraw(char *buf, int len);
+int sensors_format_baroset(char *buf, int len);
 int sensors_format_imu(char *buf, size_t len);
 int sensors_format_baro(char *buf, size_t len);
 int sensors_format_rtc(char *buf, size_t len);

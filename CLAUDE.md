@@ -26,10 +26,13 @@ The device's purpose is a vario: vertical speed, later signalled by the piezo.
 The step plan agreed 2026-12-13 is in `ARCHITECTURE.md` ("Vario") — step 1
 (barometer only, `vario.c`) and step 2 (IMU vertical acceleration,
 `imu_vert.c`) are in, plus a 6-side accelerometer calibration (`acc_cal.c`,
-stored in the data flash); next is step 3 (Kalman fusion). Ask before going
-beyond the plan. No case or foam
-for the test board yet: the barometer reacts strongly to light and air
-flow, so cover it (opaque, not airtight) for barometer tests.
+stored in the data flash); step 3 (Kalman fusion, `fusion.c`) is being
+tested and tuned; step 4 (buzzer) comes after. Ask before going beyond the
+plan. **U3 (BMP581) on the first board was found faulty on 2026-12-14**
+(drifts by hundreds of Pa per minute, reads ~85 hPa low; see ARCHITECTURE.md
+"Sensors") — barometer results from that board are not usable until U3 is
+replaced. No case or foam for the test board yet: cover the barometer
+(opaque, not airtight) for barometer tests.
 
 **Read `ARCHITECTURE.md` first.** It is the detailed, up-to-date design document
 of the copied firmware (peripherals, cores, boot/update system, web interface,

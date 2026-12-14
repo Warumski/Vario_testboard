@@ -14,7 +14,9 @@ to the host as a CDC-NCM network device (inbox drivers on Windows 10 1703+,
 macOS, Linux, Android and iOS), paired with a hand-rolled DHCP server and a
 DNS responder, and it serves a small web page with:
 
-- a **barometric vario** (`vario.c`, step 1 of the vario plan): climb
+- the **vario climb rate** from a Kalman filter (`fusion.c`, step 3)
+  combining the IMU's vertical acceleration with the barometer;
+- a **barometric climb rate** (`vario.c`, step 1 of the vario plan): climb
   rate from 50Hz BMP581 samples, least-squares fits over 0.5/1/2 s, with
   a live chart and noise figures;
 - **vertical acceleration from the IMU** (`imu_vert.c`, step 2), however
@@ -176,6 +178,8 @@ interface-up would otherwise stall the boot for 3s.
 | `/dflash?test=1` | Starts the data flash test (ignored while one runs): erase the last 4KB sector 0x1FF000, check blank, program one 256-byte page (pattern changes per run), read back; replies with `/status.shtml` |
 | `/rtcset?y=&mo=&d=&wd=&h=&mi=&s=` | Writes the PC's local time into the RV-3028 (24h, weekday 0-6 as JS `getDay()`, year 2000-2099, range-checked) and clears PORF; replies with `/status.shtml`. The page sends it at the PC's next full second |
 | `/acccal?cap=1` · `/acccal?ox=&oy=&oz=&sx=&sy=&sz=` · `/acccal?clear=1` | Accelerometer calibration: start a 2 s capture of the raw vector; set offset (g) + scale per axis (all six needed, range-checked: \|offset\| ≤ 0.25 g, scale 0.85-1.15) and save to the data flash; back to identity + erase the record. Replies with `/status.shtml` |
+| `/fusion?sh=&sa=&sb=` · `/fusion?reset=1` | Kalman filter tuning (all three needed, range-checked: σh 0.005-5 m, σa 0.005-10 m/s², σb 0-5 m/s²/√s; RAM only, defaults after a reboot); restart the filter from the next barometer sample. Replies with `/status.shtml` |
+| `/baroset?osrp=&osrt=&iirp=&iirt=` | BMP581 filtering, codes 0-7 (all four needed): pressure / temperature oversampling x1…x128, IIR coefficient bypass/1/3/7/15/31/63/127 for pressure / temperature. Applied at once via standby (re-runs the init, ~4 ms); RAM only, boot x16 / x1 / off / off. Replies with `/status.shtml` |
 | `/imurange?acc=0-3&gyr=0-4` | BMI270 ranges, register codes (acc ±2/4/8/16 g, gyr ±2000/1000/500/250/125 °/s); kept across a re-init, lost on reboot; replies with `/status.shtml` |
 | `/reset` | Deferred plain reboot |
 | `/flipslot` | Deferred A/B slot switch + reboot (manual, no upload) |
@@ -202,6 +206,9 @@ interface-up would otherwise stall the boot for 3s.
 | 15 `vario` | `-` before the first sample, else `ok,rate_Hz,alt_m,age_ms,v0.5,v1,v2,rms0.5,rms1,rms2,via_pin,via_poll` — measured BMP581 sample rate, standard-atmosphere altitude, ms since the newest sample, climb rate (m/s, up +) of the 0.5/1/2 s fits, their residual RMS (Pa), sample counts by path (data-ready pin / register-poll fallback). `--` for a window without enough samples (see Vario) |
 | 16 `imuvert` | `-` before the first sample, else `ok,rate_Hz,a_vert,a_mag,n,g_ref,ux,uy,uz,bx,by,bz,still,sat,count` — IMU sample rate (per second), vertical acceleration along the tracked "up" and the magnitude method \|a\| − g (m/s², up +, mean of the n samples since the previous reply), 1 g as measured at rest (g), "up" unit vector in chip axes, gyro offset (°/s), still 0/1, samples with an axis at its range limit, samples since boot (see Vertical acceleration) |
 | 17 `acccal` | `src,ox,oy,oz,sx,sy,sz,cap_state,cap_count,cx,cy,cz,save` — calibration source `none`/`flash`/`new`, offsets (g) and scales in use, capture state `idle`/`running`/`done`/`moved`, completed captures since boot, the last capture's averaged raw vector (g), data flash save result `none`/`saving`/`saved`/`erased`/`fail,<step>` (may contain a comma — last field) |
+| 18 `fusion` | `-` before the first barometer sample, else `ok,h,v,b,sd_v,sd_b,innov_rms,sigma_h,sigma_a,sigma_b,imu_steps,baro_updates,imu` — Kalman altitude (m), climb rate (m/s, up +), accelerometer offset estimate (m/s²), the filter's own 1σ of v and b, RMS of (barometer − predicted altitude) over ~1 s (m), the three settings, step/update counts, imu 1/0 (IMU samples arriving / barometer only) |
+| 19 `baroraw` | `-` before the first sample, else `seq,p1..p8,t1..t8` — sequence number of the newest BMP581 sample since boot, then the last 8 samples oldest first: pressure raw (1/64 Pa), temperature raw (1/65536 °C). The page takes the ones it hasn't seen (8 cover 160 ms at 50 Hz, the poll is ~100 ms) and counts the rest as missed |
+| 20 `baroset` | `osr_p,osr_t,iir_p,iir_t,osr_eff` — BMP581 filtering codes in use and the OSR_EFF register (hex: bits 2:0 osr_t_eff, 5:3 osr_p_eff, 7 odr_is_valid), read every 100 ms |
 
 (Tags 5-7 were `uptime`, `polls`, `clicks` of the communication test
 until it was removed on 2026-12-13; everything after them moved up by 3.)
@@ -217,7 +224,29 @@ abort — fixed-interval polling piled up overlapping requests on the small
 TCP stack while the device was busy (flash writes, reboots). A failed
 poll leaves the shown values as they were (no link indicator since the
 communication test was removed).
-- *Vario · barometer only* (top of the page): the climb rate of the
+- *Vario · barometer + IMU* (top of the page): the Kalman climb rate as
+  the big number; 60 s chart of it (slot 1 blue) against the 1 s
+  barometer fit (slot 2 orange); a table with both values and their 10 s
+  noise; "Height since Zero" chart (filter h and the barometer's latest
+  altitude from line 15, both relative to Zero / the first reply, ±0.5…500
+  m) with Zero / Pause; filter altitude, accelerometer offset estimate ±1σ, the filter's
+  own climb-rate 1σ, barometer-vs-prediction RMS; the three settings as
+  number inputs with Apply / Defaults, Restart filter, Pause / Clear. The
+  inputs follow the device's values, except from the first edit until
+  Apply/Defaults ("edited — press Apply"): pressing Apply takes the focus
+  off the field ~0.1 s before the click fires, and a status reply in
+  between used to put the old value back (first board test). Arrows step
+  from min = 0 (with min 0.005 they gave 0.205).
+- *Barometer · raw samples*: BMP581 filter settings (pressure /
+  temperature oversampling, IIR pressure / temperature) with Apply (same
+  "edited — press Apply" guard as the Kalman settings) and the effective
+  values from OSR_EFF; every 50 Hz sample (line 19) in two charts —
+  pressure since Zero (Pa) and temperature since Zero (m°C), each sample
+  placed 20 ms apart back from the reply time; stats over 1 s / 10 s: std
+  of the samples, sample-to-sample std/√2 (white-noise part), temperature
+  change; Zero, Pause, Start/Stop recording and Download CSV
+  (`seq,time_s,pressure_Pa,temperature_C`, every received sample).
+- *Barometer climb rate · diagnostics* (was "Vario · barometer only"): the climb rate of the
   chosen fit window as a big number; a 60 s canvas chart of all three
   windows (0.5 / 1 / 2 s, colours = categorical slots 1-3 blue / orange /
   aqua with separate dark and light steps, symmetric y range ±0.5/1/2/3/5/10
@@ -322,6 +351,36 @@ from, is in the comment blocks of `sensors.c`. In short:
   from direct air flow.
   Data: 6 bytes from 0x1D — temperature s24/2^16 °C, pressure u24/2^6 Pa.
   Verified on the first board 2026-12-06: 987.9 hPa, 25.5 °C.
+- **BMP581 filtering, selectable from the page since 2026-12-14**
+  (`/baroset`, `sensors_baro_set()` re-runs the init): OSR_CONFIG osr_t
+  bits 2:0, osr_p 5:3, press_en 6 (codes x1…x128); DSP_CONFIG 0x30 bit 3
+  shdw_sel_iir_t / bit 5 shdw_sel_iir_p (data registers show the
+  IIR-filtered value — set together with a non-bypass coefficient);
+  DSP_IIR 0x31 set_iir_t bits 2:0, set_iir_p 5:3 (bypass, 1, 3, 7, 15, 31,
+  63, 127), writable only in STANDBY; OSR_EFF 0x38 osr_t_eff 2:0,
+  osr_p_eff 5:3, odr_is_valid 7. Source: Bosch BMP5_SensorAPI v1.5.0
+  (`bmp5_defs.h`, `bmp5.c`, GitHub), read 2026-12-14 — it also confirms
+  INT_CONFIG 0x14, INT_SOURCE 0x15, INT_STATUS 0x27 and drdy = bit 0.
+  Boot: x16 / x1 / IIR off (as in steps 1-3). Reason: board test
+  2026-12-14 with the board lying still showed a fit residual of ~5 Pa
+  (step 1: 0.3 Pa) and climb-rate swings of ±3 m/s — the raw-sample view
+  and these settings are there to find out why.
+- **U3 BMP581 on the first board is FAULTY (2026-12-14) — replace it.**
+  Raw-sample view, board lying still: fast noise fine (0.05-0.17 Pa with
+  IIR 31-63), but the reading drifts by hundreds of Pa per minute
+  (+463 Pa in 55 s; −126 Pa in 33 s), with no consistent temperature
+  relation (−1650 then +1700 Pa/°C — not a plain compensation error), and
+  the absolute value is far off: 918-927 hPa while the location is near
+  sea level and the local sea-level pressure was ~1009 hPa (user,
+  weather report) → ~82-91 hPa too low (~700-800 m). The filter
+  altitude crept 45 → 240 → ~740 m over the day. On 2026-12-06 it read
+  987.9 hPa (probably already ~20 hPa low). History: U3 didn't answer at
+  first and started working "after work on the board" (see "BMP581 (U3)
+  not answering"); rework heat or flux in the vent hole are the likely
+  cause. This drift is also behind the bad results of the step 1-3 board
+  tests (fake sink/climb while still, 50 m jumps, the strong light
+  sensitivity). Replacement: new part, no hot air on its top (preheat
+  from below), no flux into the port. Firmware unchanged by this.
 
 ## Vario (`vario.c`) — step 1: barometer only
 
@@ -378,6 +437,51 @@ decays with g_ref (τ 10 s, only while still). From flat/upside down: z
 offset ≈ +10 mg, z scale ≈ −0.8 %. → 6-side calibration below. Sample
 rate measured 84 Hz, not 100 (next read scheduled 10 ms after the previous
 one finished) → fixed 10 ms grid since.
+
+## Kalman filter (`fusion.c`) — step 3
+
+State x = [h, v, b]: altitude (m), climb rate (m/s), offset of the
+measured vertical acceleration (m/s²).
+- Predict, every IMU sample (`fusion_imu()` from `sensors_imu_task()`,
+  dt measured, ≤ 0.1 s): a = a_vert − b; h += v·dt + a·dt²/2; v += a·dt;
+  F = [[1, dt, −dt²/2], [0, 1, −dt], [0, 0, 1]]; P = F P Fᵀ + G Gᵀ·qa +
+  diag(0, 0, σb²·dt), G = [dt²/2, dt, 0], qa = σa²·(0.01 s/dt) (σa = error
+  of one 100 Hz sample, rate-independent). A sample with an axis at its
+  range limit predicts with a = 0 and σa = 2 m/s².
+- Update, every barometer sample (`fusion_baro()` from
+  `vario_add_baro_sample()`): z = standard-atmosphere altitude, H = [1 0 0],
+  S = P00 + σh², K = P[:,0]/S, x += K·(z − h), P −= K·P[0,:], symmetrized.
+  No IMU sample for 100 ms: the update first predicts to its own time
+  with a = 0, σa = 2 m/s² (barometer only).
+- Start: first barometer sample, h = z, v = 0, b = 0, P = diag(σh², 1,
+  0.25). Restart: `/fusion?reset=1`.
+- Defaults σh 1.0 m, σa 0.1 m/s², σb 0.2 m/s²/√s (since the first board
+  test, was 0.2 / 0.3 / 0.1); crossover ω ≈ (Qc/Rc)^¼, Qc = σa²·0.01 s,
+  Rc = σh²·0.02 s → ~0.27 rad/s, i.e. the IMU carries ~3-4 s alone —
+  possible since the calibration (~1 mg), and needed: under two cups the
+  barometer still jumps with hand movement, breath and air pumped through
+  the gap (jolts of 0.3-1 s).
+- Checked offline 2026-12-14 (Python port of the same equations,
+  synthetic data: accel noise 0.013 m/s²/sample + 0.01 offset, barometer
+  0.03 m white ± a 0.1 m / 7 s wobble, climb 0 → 1 m/s in 0.5 s, turn
+  offset building up to 1.5 m/s² with τ 5 s): +0.42 m/s 0.25 s into the
+  climb (truth +0.5, 1 s fit still ~0); rest noise 0.009 m/s with white
+  barometer noise, 0.09 m/s with the wobble (for every setting — a slow
+  pressure wobble looks like slow real motion; only shading helps); worst
+  error while the turn offset builds up 0.24 m/s (σb 0.05: 0.29; 0.2:
+  0.20). Same simulation with a 0.1 m / 1 s pressure wobble (breath-like,
+  ~0.6 m/s apparent): rest noise 0.059 m/s at 0.2/0.3/0.1, 0.034 at the
+  new 1.0/0.1/0.2 (turn error 0.31, +0.45 m/s 0.25 s into the climb),
+  0.022 at 2.0/0.1/0.2 (turn error 0.43).
+- First board test 2026-12-14 (σh 0.4, board in two cups, lifted 1 m up
+  and down by hand): calm → both lines flat; lifts → ±2.5 m/s swings,
+  plausible for brisk 1 m lifts; some barometer spikes (+3.2 m/s) with no
+  match in the filter. A climb-rate chart can't separate motion from
+  jolts → the page got a "Height since Zero" chart (filter height vs.
+  barometer altitude): a 1 m lift must show a clean +1.00 m step.
+- Pressure jolts are a case-design matter too: a small vent hole into
+  the case volume is a pneumatic low-pass (flow resistance × volume)
+  that smooths breath and hand movement before the sensor sees them.
 
 ## Accelerometer calibration (`acc_cal.c`)
 
@@ -577,6 +681,7 @@ release, check `ncm_device.c` and drop this section.
 | `pmic.c/h` | nPM1300 read-only monitor; interrupt-line levels |
 | `sensors.c/h` | BMI270 / BMP581 / RV-3028 init and readings, SSI formatting, RTC set. The comment blocks there list every register value with its datasheet page |
 | `vario.c/h` | Barometric climb rate: sample ring, least-squares fits over 0.5/1/2 s, "vario" SSI field |
+| `fusion.c/h` | Kalman filter (altitude, climb rate, accel offset) from IMU vertical acceleration + barometric altitude, "fusion" SSI field, tuning |
 | `acc_cal.c/h` | Accelerometer calibration: 2 s captures, offset/scale applied per sample, record in the data flash, "acccal" SSI field |
 | `imu_vert.c/h` | Orientation-free vertical acceleration: "up" tracking (gyro + gravity pull), still detection, gyro offset / 1 g learning, "imuvert" SSI field |
 | `bmi270_config.h` | Bosch's 8KB BMI270 config file, extracted unchanged from BMI270_SensorAPI `bmi270.c` v2.86.1 (BSD-3-Clause, notice kept in the file) |

@@ -60,6 +60,7 @@ function(x_vario_add_slot_target NAME SLOT_ID FLASH_ORIGIN FLASH_LENGTH OTHER_SL
         vario.c
         imu_vert.c
         acc_cal.c
+        fusion.c
         led.c
         buzzer.c
         dataflash.c

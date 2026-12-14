@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include "pico/stdlib.h"
 #include "vario.h"
+#include "fusion.h"
 
 // ====================================================================+
 // Barometric vertical speed.
@@ -73,6 +74,7 @@ void vario_add_baro_sample(uint32_t t_us, uint32_t p_raw, bool via_pin) {
     float p = p_raw / 64.0f;
     float ratio = p / 101325.0f;
     alt_m = 44330.8f * (1.0f - powf(ratio, 0.190263f));
+    fusion_baro(t_us, alt_m); // step 3: the Kalman filter's altitude measurement
     float dhdp = -44330.8f * 0.190263f / 101325.0f * powf(ratio, 0.190263f - 1.0f);
 
     // Walk back from the newest sample; a window's sums are complete

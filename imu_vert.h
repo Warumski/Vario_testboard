@@ -12,8 +12,11 @@
 // --------------------------------------------------------------------+
 
 // One IMU sample: t_us = time_us_32() when read, acc in g, gyr in deg/s
-// (chip axes), saturated = some axis at its range limit.
-void imu_vert_add_sample(uint32_t t_us, const float acc_g[3], const float gyr_dps[3], bool saturated);
+// (chip axes), saturated = some axis at its range limit. Returns true
+// and this sample's vertical acceleration (m/s^2, up +) in *a_vert once
+// the filter runs (false for the very first sample).
+bool imu_vert_add_sample(uint32_t t_us, const float acc_g[3], const float gyr_dps[3], bool saturated,
+                         float *a_vert);
 
 // Restarts the "1 g at rest" level from 1.000 g — after the accelerometer
 // calibration changed (acc_cal.c).

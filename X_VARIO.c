@@ -11,6 +11,7 @@
 #include "vario.h"
 #include "imu_vert.h"
 #include "acc_cal.h"
+#include "fusion.h"
 #include "led.h"
 #include "buzzer.h"
 #include "dataflash.h"
@@ -34,7 +35,8 @@
 // readings the page
 // shows live (sensors.c); the barometer's samples give the climb rate
 // (vario.c, barometer only so far) and the IMU the vertical acceleration
-// (imu_vert.c). Test controls for the rest of the board: RGB
+// (imu_vert.c); a Kalman filter combines both into the climb rate
+// (fusion.c). Test controls for the rest of the board: RGB
 // LED (led.c), piezo (buzzer.c), SPI data flash (dataflash.c), PMIC
 // monitor and interrupt lines (pmic.c). Pin map in vario_pins.h.
 //
@@ -324,6 +326,37 @@ const char *acccal_cgi_handler(int iIndex, int iNumParams, char *pcParam[], char
     return "/status.shtml";
 }
 
+// BMP581 filtering from the page: /baroset?osrp=&osrt=&iirp=&iirt= (codes
+// 0-7, all four needed, see sensors.h). Replies with the status.
+const char *baroset_cgi_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
+    (void) iIndex;
+    static const char *const names[4] = { "osrp", "osrt", "iirp", "iirt" };
+    int v[4] = { -1, -1, -1, -1 };
+    for (int i = 0; i < iNumParams; i++) {
+        for (int k = 0; k < 4; k++) {
+            if (strcmp(pcParam[i], names[k]) == 0) v[k] = atoi(pcValue[i]);
+        }
+    }
+    sensors_baro_set(v[0], v[1], v[2], v[3]); // range-checked there
+    return "/status.shtml";
+}
+
+// Kalman filter tuning (fusion.h), replies with the status:
+//   /fusion?sh=&sa=&sb=   set all three (RAM only)
+//   /fusion?reset=1       restart the filter
+const char *fusion_cgi_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
+    (void) iIndex;
+    float sh = -1.0f, sa = -1.0f, sb = -1.0f;
+    for (int i = 0; i < iNumParams; i++) {
+        if (strcmp(pcParam[i], "sh") == 0) sh = strtof(pcValue[i], NULL);
+        else if (strcmp(pcParam[i], "sa") == 0) sa = strtof(pcValue[i], NULL);
+        else if (strcmp(pcParam[i], "sb") == 0) sb = strtof(pcValue[i], NULL);
+        else if (strcmp(pcParam[i], "reset") == 0) fusion_reset();
+    }
+    if (sh >= 0.0f && sa >= 0.0f && sb >= 0.0f) fusion_set_params(sh, sa, sb); // range-checked there
+    return "/status.shtml";
+}
+
 // --------------------------------------------------------------------+
 // Board test controls. Each replies with the status, so the page shows
 // the new state at once. Unknown/out-of-range values are ignored.
@@ -372,6 +405,8 @@ static const tCGI cgi_handlers[] = {
     {"/rtcset", rtcset_cgi_handler},
     {"/imurange", imurange_cgi_handler},
     {"/acccal", acccal_cgi_handler},
+    {"/fusion", fusion_cgi_handler},
+    {"/baroset", baroset_cgi_handler},
     {"/reset", reset_cgi_handler},
     {"/flipslot", flip_slot_cgi_handler},
     {"/generate_204", captive_portal_cgi_handler},       // Android (primary + play.googleapis.com fallback)
@@ -386,7 +421,7 @@ static const tCGI cgi_handlers[] = {
 // to 8 characters (LWIP_HTTPD_MAX_TAG_NAME_LEN); a longer one silently
 // never matches.
 // --------------------------------------------------------------------+
-static const char *ssi_tags[] = { "fwver", "slot", "peek", "flag", "upload", "i2c", "i2cscan", "imu", "baro", "rtc", "led", "buzz", "dflash", "pmic", "intpins", "vario", "imuvert", "acccal" };
+static const char *ssi_tags[] = { "fwver", "slot", "peek", "flag", "upload", "i2c", "i2cscan", "imu", "baro", "rtc", "led", "buzz", "dflash", "pmic", "intpins", "vario", "imuvert", "acccal", "fusion", "baroraw", "baroset" };
 
 static u16_t ssi_handler(int iIndex, char *pcInsert, int iInsertLen) {
     switch (iIndex) {
@@ -440,6 +475,12 @@ static u16_t ssi_handler(int iIndex, char *pcInsert, int iInsertLen) {
             return (u16_t) imu_vert_format_status(pcInsert, iInsertLen);
         case 17: // acccal — accelerometer calibration + capture state (acc_cal.c)
             return (u16_t) acc_cal_format_status(pcInsert, iInsertLen);
+        case 18: // fusion — Kalman filter: altitude, climb rate, accel offset (fusion.c)
+            return (u16_t) fusion_format_status(pcInsert, iInsertLen);
+        case 19: // baroraw — the last 8 BMP581 samples, raw, with sequence number
+            return (u16_t) sensors_format_baroraw(pcInsert, iInsertLen);
+        case 20: // baroset — BMP581 oversampling / IIR codes + OSR_EFF
+            return (u16_t) sensors_format_baroset(pcInsert, iInsertLen);
         default:
             return 0;
     }

@@ -5,6 +5,7 @@
 #include "vario.h"
 #include "imu_vert.h"
 #include "acc_cal.h"
+#include "fusion.h"
 #include "vario_pins.h"
 #include "bmi270_config.h"
 
@@ -144,7 +145,8 @@ void sensors_imu_task(void) {
     acc_cal_feed(imu_acc, imu_gyr); // calibration captures use the raw values
     acc_cal_apply(imu_acc);         // everything else sees calibrated ones
     imu_valid = true;
-    imu_vert_add_sample(now, imu_acc, imu_gyr, sat);
+    float a_vert;
+    if (imu_vert_add_sample(now, imu_acc, imu_gyr, sat, &a_vert)) fusion_imu(now, a_vert, !sat);
 }
 
 static void bmi270_read_temp(void) {
@@ -210,13 +212,33 @@ bool sensors_imu_set_range(int acc_code, int gyr_code) {
 #define BMP_REG_TEMP_XLSB  0x1D
 #define BMP_REG_INT_STATUS 0x27
 #define BMP_REG_STATUS     0x28
+#define BMP_REG_DSP_CONFIG 0x30
+#define BMP_REG_DSP_IIR    0x31
 #define BMP_REG_OSR        0x36
 #define BMP_REG_ODR        0x37
+#define BMP_REG_OSR_EFF    0x38
 #define BMP_CHIP_ID        0x50
 #define BMP_ODR_STANDBY    0xBC   // deep_dis | odr 0x0F (50Hz) << 2 | pwr_mode 00 standby
 #define BMP_ODR_NORMAL     0xBD   // same, pwr_mode 01 normal
-#define BMP_OSR            0x60   // press_en | osr_p x16 (4 << 3) | osr_t x1
+#define BMP_PRESS_EN       0x40   // OSR_CONFIG: press_en | osr_p << 3 | osr_t
 #define BMP_INT_LATCHED_HI 0x03   // int_mode latched | int_pol active high | push-pull, int_en 0
+// Filtering settings, changeable from the page (/baroset). Register
+// facts from Bosch's BMP5_SensorAPI v1.5.0 (bmp5_defs.h / bmp5.c, read
+// 2026-12-14 — the PDF can't be opened on this PC):
+//   OSR_CONFIG 0x36: osr_t bits 2:0, osr_p bits 5:3, press_en bit 6;
+//     codes 0-7 = x1, x2, x4, ... x128.
+//   DSP_CONFIG 0x30: bit 3 shdw_sel_iir_t, bit 5 shdw_sel_iir_p = the data
+//     registers show the IIR-filtered value (else unfiltered).
+//   DSP_IIR 0x31: set_iir_t bits 2:0, set_iir_p bits 5:3; codes 0-7 =
+//     bypass, coefficient 1, 3, 7, 15, 31, 63, 127. "IIR configuration is
+//     writable only during STANDBY mode" (bmp5.c) — bmp581_init() writes
+//     it there; a non-bypass IIR also needs deep standby disabled (it is).
+//   OSR_EFF 0x38: osr_t_eff bits 2:0, osr_p_eff bits 5:3, odr_is_valid
+//     bit 7 (0 = the oversampling doesn't fit the 50Hz output rate; the
+//     chip then uses a lower effective oversampling).
+// Boot values = what steps 1-3 ran with: osr_p x16, osr_t x1, IIR off.
+static uint8_t baro_osr_p = 4, baro_osr_t = 0, baro_iir_p = 0, baro_iir_t = 0;
+static uint8_t baro_osr_eff = 0;   // last OSR_EFF read (sensors_poll)
 #define BMP_INT_EN         0x08
 #define BMP_INT_DRDY       0x01   // INT_SOURCE enable bit = INT_STATUS flag bit
 // The pin fallback: if the pin hasn't shown a sample for this long, ask
@@ -230,6 +252,13 @@ static uint8_t baro_status = 0;
 static bool baro_valid = false;
 static float baro_pa, baro_temp;
 static uint32_t baro_last_sample_us, baro_last_poll_us;
+
+// The last BARO_RAW_N samples as read (raw counts), for the page's raw
+// view: it polls at 10Hz and picks out the ones it hasn't seen by seq.
+#define BARO_RAW_N 8
+static uint32_t raw_seq = 0;                 // samples since boot (newest = raw_seq)
+static uint32_t raw_p[BARO_RAW_N];           // pressure, 1/64 Pa
+static int32_t raw_t[BARO_RAW_N];            // temperature, 1/65536 degC
 
 static void bmp581_init(void) {
     uint8_t id, st;
@@ -251,7 +280,13 @@ static void bmp581_init(void) {
                i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_INT_SOURCE, BMP_INT_DRDY) &&
                i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_INT_CONFIG, (uint8_t) (icfg | BMP_INT_EN)) &&
                i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_INT_STATUS, &ist, 1); // clears old flags (POR)
-    ok = ok && i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_OSR, BMP_OSR) &&
+    // Oversampling and IIR filter (still in standby, where DSP_IIR is writable)
+    uint8_t dsp = 0;
+    ok = ok && i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_DSP_CONFIG, &dsp, 1);
+    dsp = (uint8_t) ((dsp & ~0x28u) | (baro_iir_t ? 0x08u : 0u) | (baro_iir_p ? 0x20u : 0u));
+    ok = ok && i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_DSP_CONFIG, dsp) &&
+               i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_DSP_IIR, (uint8_t) ((baro_iir_p << 3) | baro_iir_t)) &&
+               i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_OSR, (uint8_t) (BMP_PRESS_EN | (baro_osr_p << 3) | baro_osr_t)) &&
                i2c_bus_write_reg(I2C_ADDR_BMP581, BMP_REG_ODR, BMP_ODR_NORMAL);
     uint8_t odr = 0;
     ok = ok && i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_ODR, &odr, 1) && (odr & 0x03) == 0x01;
@@ -261,8 +296,8 @@ static void bmp581_init(void) {
 }
 
 // Reads the 6 data bytes into baro_temp/baro_pa; returns the raw pressure
-// (1/64 Pa) through *p_raw.
-static bool bmp581_read_data(uint32_t *p_raw) {
+// (1/64 Pa) and temperature (1/65536 degC) through *p_raw / *t_raw.
+static bool bmp581_read_data(uint32_t *p_raw, int32_t *t_raw) {
     uint8_t d[6];
     if (!i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_TEMP_XLSB, d, sizeof(d))) {
         baro_valid = false;
@@ -275,30 +310,70 @@ static bool bmp581_read_data(uint32_t *p_raw) {
     baro_pa = p / 64.0f;
     baro_valid = true;
     *p_raw = p;
+    *t_raw = t;
     return true;
+}
+
+static void baro_accept(uint32_t now, uint32_t p_raw, int32_t t_raw, bool via_pin) {
+    baro_last_sample_us = now;
+    raw_seq++;
+    raw_p[raw_seq % BARO_RAW_N] = p_raw;
+    raw_t[raw_seq % BARO_RAW_N] = t_raw;
+    vario_add_baro_sample(now, p_raw, via_pin);
 }
 
 void sensors_baro_task(void) {
     if (baro_state != SNS_OK) return;
     uint32_t now = time_us_32();
     uint32_t p_raw;
+    int32_t t_raw;
     uint8_t ist = 0;
     if (gpio_get(PIN_INT_BARO)) {
         // Data first, then INT_STATUS (clears the latch). A sample that
         // lands between the two reads is lost, never read twice. Pin high
         // without drdy in INT_STATUS: nothing new — drop the read.
-        if (!bmp581_read_data(&p_raw)) return;
+        if (!bmp581_read_data(&p_raw, &t_raw)) return;
         if (!i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_INT_STATUS, &ist, 1) || !(ist & BMP_INT_DRDY)) return;
-        baro_last_sample_us = now;
-        vario_add_baro_sample(now, p_raw, true);
+        baro_accept(now, p_raw, t_raw, true);
         return;
     }
     if (now - baro_last_sample_us < BMP_FALLBACK_US || now - baro_last_poll_us < BMP_POLL_US) return;
     baro_last_poll_us = now;
     if (!i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_INT_STATUS, &ist, 1) || !(ist & BMP_INT_DRDY)) return;
-    if (!bmp581_read_data(&p_raw)) return;
-    baro_last_sample_us = now;
-    vario_add_baro_sample(now, p_raw, false);
+    if (!bmp581_read_data(&p_raw, &t_raw)) return;
+    baro_accept(now, p_raw, t_raw, false);
+}
+
+bool sensors_baro_set(int osr_p, int osr_t, int iir_p, int iir_t) {
+    if (osr_p < 0 || osr_p > 7 || osr_t < 0 || osr_t > 7 || iir_p < 0 || iir_p > 7 || iir_t < 0 || iir_t > 7) return false;
+    baro_osr_p = (uint8_t) osr_p;
+    baro_osr_t = (uint8_t) osr_t;
+    baro_iir_p = (uint8_t) iir_p;
+    baro_iir_t = (uint8_t) iir_t;
+    if (baro_state == SNS_ABSENT) return true; // applied by the next init
+    bmp581_init(); // standby -> write all -> normal (blocks ~4ms)
+    return baro_state == SNS_OK;
+}
+
+// "seq,p1..p8,t1..t8": seq = number of the newest sample since boot, then
+// the last 8 samples oldest first: pressure raw (1/64 Pa), temperature
+// raw (1/65536 degC). "-" before the first sample.
+int sensors_format_baroraw(char *buf, int len) {
+    if (raw_seq == 0) return snprintf(buf, (size_t) len, "-");
+    int n = snprintf(buf, (size_t) len, "%lu", (unsigned long) raw_seq);
+    for (int k = BARO_RAW_N - 1; k >= 0 && n < len; k--) {
+        n += snprintf(buf + n, (size_t) (len - n), ",%lu", (unsigned long) raw_p[(raw_seq - (uint32_t) k) % BARO_RAW_N]);
+    }
+    for (int k = BARO_RAW_N - 1; k >= 0 && n < len; k--) {
+        n += snprintf(buf + n, (size_t) (len - n), ",%ld", (long) raw_t[(raw_seq - (uint32_t) k) % BARO_RAW_N]);
+    }
+    return n < len ? n : len - 1;
+}
+
+// "osr_p,osr_t,iir_p,iir_t,osr_eff": the codes set (see above) and the
+// OSR_EFF register (hex) as last read.
+int sensors_format_baroset(char *buf, int len) {
+    return snprintf(buf, (size_t) len, "%u,%u,%u,%u,%02x", baro_osr_p, baro_osr_t, baro_iir_p, baro_iir_t, baro_osr_eff);
 }
 
 // ====================================================================+
@@ -355,6 +430,7 @@ void sensors_retry(void) {
 
 void sensors_poll(void) {
     bmi270_read_temp(); // the IMU data comes from sensors_imu_task() at 100Hz
+    if (baro_state == SNS_OK) i2c_bus_read(I2C_ADDR_BMP581, BMP_REG_OSR_EFF, &baro_osr_eff, 1);
     rv3028_poll();      // the barometer is read by sensors_baro_task(), at its own 50Hz
 }
 

@@ -63,20 +63,21 @@ static uint32_t n_sum = 0;
 static uint32_t rate_t0, rate_n = 0;
 static float rate_hz = 0.0f;
 
-void imu_vert_add_sample(uint32_t t_us, const float acc_g[3], const float gyr_dps[3], bool saturated) {
+bool imu_vert_add_sample(uint32_t t_us, const float acc_g[3], const float gyr_dps[3], bool saturated,
+                         float *a_vert) {
     count_all++;
     if (saturated) count_sat++;
     float fn = sqrtf(acc_g[0] * acc_g[0] + acc_g[1] * acc_g[1] + acc_g[2] * acc_g[2]);
     if (!started) {
-        if (fn < 0.1f) return;
+        if (fn < 0.1f) return false;
         for (int i = 0; i < 3; i++) up[i] = acc_g[i] / fn;
         last_t = calm_since = rate_t0 = t_us;
         started = true;
-        return;
+        return false;
     }
     float dt = (t_us - last_t) * 1e-6f;
     last_t = t_us;
-    if (dt <= 0.0f) return;
+    if (dt <= 0.0f) return false;
     if (dt > MAX_DT_S) dt = MAX_DT_S;
 
     rate_n++;
@@ -120,6 +121,8 @@ void imu_vert_add_sample(uint32_t t_us, const float acc_g[3], const float gyr_dp
     sum_av += last_av;
     sum_am += last_am;
     n_sum++;
+    *a_vert = last_av;
+    return true;
 }
 
 void imu_vert_reset_gref(void) { g_ref = 1.0f; }
